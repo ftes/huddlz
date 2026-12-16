@@ -14,6 +14,7 @@ defmodule Huddlz.Communities.Huddl.Changes.PlanSocialPosts do
 
   use Ash.Resource.Change
 
+  alias Huddlz.Communities.Huddl
   alias Huddlz.Social.Schedule
 
   @impl true
@@ -21,7 +22,7 @@ defmodule Huddlz.Communities.Huddl.Changes.PlanSocialPosts do
     Ash.Changeset.after_action(changeset, fn changeset, huddl ->
       :ok = Schedule.plan_huddl(huddl)
       :ok = announce(changeset, huddl)
-      :ok = follow_up(changeset, huddl)
+      :ok = follow_up(changeset.context, huddl)
       {:ok, huddl}
     end)
   end
@@ -31,7 +32,7 @@ defmodule Huddlz.Communities.Huddl.Changes.PlanSocialPosts do
       not published_now?(changeset, huddl) ->
         :ok
 
-      is_nil(huddl.huddl_template_id) ->
+      one_off?(huddl) ->
         Schedule.announce(huddl, :when_published)
 
       series_published?(changeset) ->
@@ -42,22 +43,22 @@ defmodule Huddlz.Communities.Huddl.Changes.PlanSocialPosts do
     end
   end
 
-  defp follow_up(changeset, huddl) do
-    before = changeset.data
-
-    cond do
-      changeset.context[:lifecycle_transition] == :cancelled ->
-        Schedule.follow_up(huddl, :cancelled)
-
-      changeset.action_type == :update and before.lifecycle_state == :published and
-        huddl.lifecycle_state == :published and
-          DateTime.compare(before.starts_at, huddl.starts_at) != :eq ->
-        Schedule.follow_up(huddl, :moved, {before.starts_at, before.time_zone})
-
-      true ->
-        :ok
-    end
+  # A huddl is in a series when its own group has that series. The id on its
+  # row does not say so.
+  defp one_off?(huddl) do
+    huddl
+    |> Ash.load!(:huddl_template, authorize?: false)
+    |> Map.fetch!(:huddl_template)
+    |> is_nil()
   end
+
+  defp follow_up(%{lifecycle_transition: :cancelled}, huddl),
+    do: Schedule.follow_up(huddl, :cancelled)
+
+  defp follow_up(%{rescheduled_from: previous}, huddl),
+    do: Schedule.follow_up(huddl, :moved, previous)
+
+  defp follow_up(_context, _huddl), do: :ok
 
   # A series goes public when it is created published, or when a drafted
   # date of it is published; its generated dates never announce themselves.
@@ -67,7 +68,7 @@ defmodule Huddlz.Communities.Huddl.Changes.PlanSocialPosts do
 
   defp series_published?(_changeset), do: true
 
-  defp published_now?(%{action_type: :create}, huddl), do: huddl.lifecycle_state == :published
+  defp published_now?(%{action_type: :create}, huddl), do: Huddl.published?(huddl)
 
   defp published_now?(changeset, _huddl),
     do: changeset.context[:lifecycle_transition] == :published

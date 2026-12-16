@@ -8,7 +8,7 @@ defmodule Huddlz.Communities.HuddlAttendee do
     domain: Huddlz.Communities,
     data_layer: AshPostgres.DataLayer,
     authorizers: [Ash.Policy.Authorizer],
-    notifiers: [Huddlz.Communities.ActivityLog],
+    notifiers: [Huddlz.Communities.ActivityLog, Ash.Notifier.PubSub],
     extensions: [AshPaperTrail.Resource, AshJsonApi.Resource, AshGraphql.Resource]
 
   graphql do
@@ -33,6 +33,19 @@ defmodule Huddlz.Communities.HuddlAttendee do
     end
   end
 
+  postgres do
+    table "huddl_attendees"
+    repo Huddlz.Repo
+
+    references do
+      reference :huddl, on_delete: :delete
+    end
+
+    custom_indexes do
+      index [:user_id]
+    end
+  end
+
   paper_trail do
     change_tracking_mode :snapshot
     store_action_name? true
@@ -45,19 +58,6 @@ defmodule Huddlz.Communities.HuddlAttendee do
     metadata :automatic?, :boolean
     version_extensions authorizers: [Ash.Policy.Authorizer]
     mixin {Huddlz.Audit.Version, :mixin, []}
-  end
-
-  postgres do
-    table "huddl_attendees"
-    repo Huddlz.Repo
-
-    references do
-      reference :huddl, on_delete: :delete
-    end
-
-    custom_indexes do
-      index [:user_id]
-    end
   end
 
   actions do
@@ -139,7 +139,7 @@ defmodule Huddlz.Communities.HuddlAttendee do
     read :drop_in_spots do
       description """
       The actor's own spots that make them a drop-in at the given groups: an
-      RSVP on a published or completed huddl, or a waitlist spot on a huddl
+      RSVP on a published huddl, upcoming or over, or a waitlist spot on a huddl
       that has not ended yet. Which groups qualify is decided by Group's
       `:groups_for_actor` with `relationship: :dropped_in`, which states the
       same rule; this read only finds the huddlz to mention for them.
@@ -152,8 +152,8 @@ defmodule Huddlz.Communities.HuddlAttendee do
       filter expr(
                user_id == ^actor(:id) and huddl.group_id in ^arg(:group_ids) and
                  huddl.is_private == false and
-                 ((huddl.lifecycle_state in [:published, :completed] and is_nil(waitlisted_at)) or
-                    (huddl.lifecycle_state == :published and huddl.ends_at > now()))
+                 huddl.published and not huddl.cancelled and
+                 (is_nil(waitlisted_at) or huddl.ends_at > now())
              )
 
       prepare build(load: [:huddl], sort: [rsvped_at: :desc])
@@ -217,7 +217,6 @@ defmodule Huddlz.Communities.HuddlAttendee do
       authorize_if relates_to_actor_via(:user)
     end
 
-    # Allow the default read action (used by aggregates like rsvp_count)
     policy action(:read) do
       description "Participation in public groups or groups the actor belongs to"
       authorize_if expr(huddl.group.is_public == true and is_nil(huddl.group.archived_at))
@@ -227,8 +226,11 @@ defmodule Huddlz.Communities.HuddlAttendee do
 
     # You see who's going only if you're going: an RSVP or a waitlist spot on
     # this huddl. Organizers get no exception here; the organize workspace has
-    # its own record of what people did.
+    # its own record of what people did. A spot can outlive the membership or
+    # the public huddl it was made under, so the huddl must still be open to
+    # its holder.
     policy action(:by_huddl) do
+      forbid_unless Huddlz.Communities.HuddlAttendee.Checks.OpenToActor
       authorize_if Huddlz.Communities.HuddlAttendee.Checks.IsAttendee
       forbid_if always()
     end
@@ -255,6 +257,20 @@ defmodule Huddlz.Communities.HuddlAttendee do
     policy action(:check_rsvp) do
       authorize_if actor_present()
     end
+  end
+
+  pub_sub do
+    module Phoenix.PubSub
+    name Huddlz.PubSub
+    prefix "huddl"
+
+    # The huddl's own topic and message, so its open pages reload. A spot is
+    # given up through the huddl's `:cancel_rsvp`, and released without it when
+    # a membership ends or an account is suspended or deleted; publishing from
+    # the spot itself covers every one of them, once.
+    transform fn notification -> {:huddl_changed, notification.data.huddl_id} end
+
+    publish :cancel_rsvp, [:huddl_id]
   end
 
   attributes do
@@ -308,6 +324,8 @@ defmodule Huddlz.Communities.HuddlAttendee do
 
     calculate :picture_url, :string, Huddlz.Communities.HuddlAttendee.Calculations.PictureUrl do
       public? true
+      sortable? false
+      filterable? false
       description "The person's current profile picture, when they have one"
     end
   end

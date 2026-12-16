@@ -4,10 +4,19 @@ defmodule Huddlz.Generator do
   """
   use Ash.Generator
 
-  alias Huddlz.Accounts.User
+  alias Huddlz.Accounts.{ApiKey, User}
   alias Huddlz.Communities.Group
   alias Huddlz.Communities.GroupMember
   alias Huddlz.Communities.Huddl
+
+  def expired_api_key(owner, name) do
+    key =
+      Ash.create!(ApiKey, %{name: name, expires_at: DateTime.add(DateTime.utc_now(), 1, :day)},
+        actor: owner
+      )
+
+    Ash.Seed.update!(key, %{expires_at: DateTime.add(DateTime.utc_now(), -1, :day)})
+  end
 
   @doc """
   Create a user with given attributes.
@@ -295,14 +304,59 @@ defmodule Huddlz.Generator do
         group_id: group_id,
         creator_id: creator_id
       },
-      overrides: opts
+      overrides: seeded_lifecycle(opts, default_starts_at)
     )
+  end
+
+  @doc """
+  Record that a person held an RSVP for a huddl that has already ended.
+
+  Attendance closes when a huddl ends, so history is written as the stored
+  record rather than through the `:rsvp` action.
+  """
+  def attended!(huddl, user) do
+    Huddlz.Communities.HuddlAttendee
+    |> Ash.Changeset.for_create(:rsvp, %{huddl_id: huddl.id, user_id: user.id})
+    |> Ash.create!(authorize?: false)
+  end
+
+  @doc """
+  Give a person an RSVP: through the `:rsvp` action while the huddl is open,
+  as stored history (`attended!/2`) once it has ended.
+  """
+  def hold_rsvp!(huddl, user) do
+    if DateTime.after?(huddl.ends_at, DateTime.utc_now()) do
+      Huddlz.Communities.rsvp_huddl!(huddl, actor: user)
+    else
+      attended!(huddl, user)
+    end
+  end
+
+  @doc """
+  Withdraw a person's RSVP: through the `:cancel_rsvp` action while the huddl
+  is open, as stored history once it has ended (a cancellation that happened
+  before the end).
+  """
+  def withdraw_rsvp!(huddl, user) do
+    if DateTime.after?(huddl.ends_at, DateTime.utc_now()) do
+      Huddlz.Communities.cancel_rsvp_huddl!(huddl, actor: user)
+    else
+      huddl.id
+      |> Huddlz.Communities.check_user_rsvp!(actor: user)
+      |> List.first()
+      |> Ash.Changeset.for_destroy(:cancel_rsvp, %{}, actor: user)
+      |> Ash.destroy!(authorize?: false)
+    end
   end
 
   @doc """
   Create a huddl with random data.
   """
   def huddl(opts \\ []) do
+    # Callers pass a keyword list or a map.
+    series = series_argument(opts[:huddl_template_id])
+    opts = Enum.reject(opts, &match?({:huddl_template_id, _}, &1))
+
     creator_id =
       opts[:creator_id] ||
         once(:default_creator_id, fn ->
@@ -358,16 +412,22 @@ defmodule Huddlz.Generator do
         event_type: :in_person,
         group_location_id: group_location_id,
         is_private: false,
-        lifecycle_state: :published,
-        huddl_template_id: nil,
         is_recurring: false,
         max_attendees: nil,
-        copied_from_id: nil
+        copied_from_id: nil,
+        draft: false
       ],
       overrides: opts,
+      private_arguments: series,
       actor: actor
     )
   end
+
+  # Which series a huddl belongs to is not an input to creating one; the
+  # series code names it privately. A fixture placed in an existing series
+  # does the same.
+  defp series_argument(nil), do: %{}
+  defp series_argument(template_id), do: %{series_template_id: template_id}
 
   @doc """
   Today's date in Eastern time, the zone every generated group and huddl uses.
@@ -469,8 +529,21 @@ defmodule Huddlz.Generator do
         group_id: group_id,
         creator_id: creator_id
       },
-      overrides: opts
+      overrides: seeded_lifecycle(opts, default_starts_at)
     )
+  end
+
+  # A seeded huddl was published before it started unless it is a draft
+  # (`draft: true`); `cancelled: true` calls it off as well.
+  defp seeded_lifecycle(opts, default_starts_at) do
+    {draft?, opts} = Keyword.pop(opts, :draft, false)
+    {cancelled?, opts} = Keyword.pop(opts, :cancelled, false)
+    now = DateTime.utc_now()
+    earliest = Enum.min([opts[:starts_at] || default_starts_at, now], DateTime)
+
+    opts
+    |> Keyword.put_new(:published_at, if(!draft?, do: DateTime.add(earliest, -1, :day)))
+    |> Keyword.put_new(:cancelled_at, if(cancelled?, do: now))
   end
 
   # Helper function to generate random hex color

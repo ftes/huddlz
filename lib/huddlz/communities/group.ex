@@ -5,13 +5,26 @@ defmodule Huddlz.Communities.Group do
 
   @name_length 3..100
 
+  # A slug is the address of a group's pages and travels in every link
+  # huddlz sends. 255 characters is two and a half times the longest name,
+  # so a name keeps its whole slug unless transliteration stretches it a
+  # long way (see `Group.Changes.GenerateSlug`).
+  @slug_format ~r/\A[a-z0-9-]+\z/
+  @slug_max_length 255
+
   require Ash.Query
+  alias Huddlz.Communities.ReleaseSpots
 
   use Ash.Resource,
     otp_app: :huddlz,
     domain: Huddlz.Communities,
     data_layer: AshPostgres.DataLayer,
     authorizers: [Ash.Policy.Authorizer],
+    # In this order: a permanent deletion tells each member's open pages to
+    # visit themselves again before it tells the pages that follow the group
+    # that the group changed. A page that hears the second first acts on a
+    # group that is gone, and says so in its own words instead of a visit's.
+    notifiers: [Huddlz.Communities.MembershipEvents, Ash.Notifier.PubSub],
     extensions: [
       AshPaperTrail.Resource,
       AshJsonApi.Resource,
@@ -47,6 +60,20 @@ defmodule Huddlz.Communities.Group do
   json_api do
     type "group"
 
+    default_fields [
+      :id,
+      :name,
+      :slug,
+      :description,
+      :location,
+      :time_zone,
+      :is_public,
+      :latitude,
+      :longitude,
+      :archived_at,
+      :image_url
+    ]
+
     routes do
       base "/groups"
 
@@ -65,20 +92,6 @@ defmodule Huddlz.Communities.Group do
     end
   end
 
-  paper_trail do
-    change_tracking_mode :snapshot
-    store_action_name? true
-    reference_source? false
-    sensitive_attributes :ignore
-    ignore_attributes [:inserted_at, :updated_at]
-    belongs_to_actor :actor, Huddlz.Accounts.User, domain: Huddlz.Accounts, on_delete: :nilify
-    metadata :impersonation_id, :uuid
-    metadata :impersonator_id, :uuid
-    metadata :automatic?, :boolean
-    version_extensions authorizers: [Ash.Policy.Authorizer]
-    mixin {Huddlz.Audit.Version, :mixin, []}
-  end
-
   postgres do
     table "groups"
     repo Huddlz.Repo
@@ -91,6 +104,20 @@ defmodule Huddlz.Communities.Group do
         using: "GIST",
         where: "latitude IS NOT NULL AND longitude IS NOT NULL"
     end
+  end
+
+  paper_trail do
+    change_tracking_mode :snapshot
+    store_action_name? true
+    reference_source? false
+    sensitive_attributes :ignore
+    ignore_attributes [:inserted_at, :updated_at]
+    belongs_to_actor :actor, Huddlz.Accounts.User, domain: Huddlz.Accounts, on_delete: :nilify
+    metadata :impersonation_id, :uuid
+    metadata :impersonator_id, :uuid
+    metadata :automatic?, :boolean
+    version_extensions authorizers: [Ash.Policy.Authorizer]
+    mixin {Huddlz.Audit.Version, :mixin, []}
   end
 
   archive do
@@ -155,12 +182,15 @@ defmodule Huddlz.Communities.Group do
     destroy :destroy do
       primary? true
       require_atomic? false
+      change Huddlz.Communities.Group.Changes.HoldInOrder
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:actor]}
       change Huddlz.Communities.Group.Changes.NotifyArchived
     end
 
     destroy :archive do
       require_atomic? false
       change Huddlz.Communities.Group.Changes.LockLifecycle
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:actor]}
       change Huddlz.Communities.Group.Changes.NotifyArchived
     end
 
@@ -190,14 +220,19 @@ defmodule Huddlz.Communities.Group do
     end
 
     create :create_group do
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:actor]}
       description "Create a new group; the owner is always the current actor."
       accept [:name, :description, :location, :latitude, :longitude, :time_zone, :is_public]
 
       validate present(:description), message: "is required"
 
-      argument :slug, :string, allow_nil?: true
+      # Not trimmed: a slug is judged exactly as it was given.
+      argument :slug, :string, allow_nil?: true, constraints: [trim?: false]
       argument :provided_latitude, :float, allow_nil?: true, public?: false
       argument :provided_longitude, :float, allow_nil?: true, public?: false
+
+      argument :pending_image_id, :uuid, public?: false
+      change Huddlz.Communities.Changes.ReplaceCover
 
       change Huddlz.Communities.Group.Changes.SetOwnerToActor
       change Huddlz.Communities.Group.Changes.AddOwnerAsMember
@@ -313,24 +348,24 @@ defmodule Huddlz.Communities.Group do
 
     read :get_for_organize do
       description """
-      Get a group by slug, but only when the actor can manage it as an
-      organizer — they own the group or are an `:organizer` GroupMember.
-      Being an administrator does not count. Drives `OrganizeLive`'s
-      per-slug auth check; nil result means "not organizable by this actor."
+      Read a group the actor owns or helps organize, including archived
+      groups. Both opening a workspace by slug and refreshing it by id
+      use this action's organizer policies.
       """
-
-      get? true
-
-      argument :slug, :string do
-        allow_nil? false
-      end
-
-      filter expr(slug == ^arg(:slug))
     end
 
     update :update_details do
       description "Update group details"
       change Huddlz.Communities.Changes.RequireActiveGroup
+
+      # Both locks prepend their hooks. Take the actor's lifecycle lock first.
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:actor]} do
+        where [changing(:is_public), attribute_equals(:is_public, false)]
+      end
+
+      change before_action(&ReleaseSpots.when_group_becomes_private/2) do
+        where [changing(:is_public), attribute_equals(:is_public, false)]
+      end
 
       accept [
         :name,
@@ -345,6 +380,9 @@ defmodule Huddlz.Communities.Group do
 
       require_atomic? false
 
+      argument :pending_image_id, :uuid, public?: false
+      change Huddlz.Communities.Changes.ReplaceCover
+
       argument :provided_latitude, :float, allow_nil?: true, public?: false
       argument :provided_longitude, :float, allow_nil?: true, public?: false
 
@@ -357,7 +395,11 @@ defmodule Huddlz.Communities.Group do
     end
 
     update :transfer_ownership do
+      change {Huddlz.Accounts.AccountLifecycleLock,
+              participants: [:actor, :owner_id, :new_owner_id]}
+
       description "Transfer the group ownership to another user; demotes the previous owner to organizer."
+
       accept []
       require_atomic? false
 
@@ -429,14 +471,37 @@ defmodule Huddlz.Communities.Group do
     end
   end
 
+  pub_sub do
+    module Phoenix.PubSub
+    name Huddlz.PubSub
+    prefix "group"
+    transform fn notification -> {:group_changed, notification.data.id} end
+
+    publish :archive, [:id]
+    publish :unarchive, [:id]
+    publish :update_details, [:id]
+    publish :destroy, [:id]
+  end
+
   validations do
     validate string_length(:name, min: @name_length.first, max: @name_length.last) do
       message "Must be between 3 and 100 characters"
     end
 
-    validate match(:slug, ~r/^[a-z0-9-]+$/) do
-      where action_is(:update_details)
+    validate match(:slug, @slug_format) do
+      where changing(:slug, touching?: true)
       message "Use only lowercase letters, numbers, and hyphens"
+    end
+
+    validate string_length(:slug, max: @slug_max_length) do
+      where changing(:slug, touching?: true)
+      message "Must be at most #{@slug_max_length} characters"
+    end
+
+    # /groups/new is the page that creates a group.
+    validate attribute_does_not_equal(:slug, "new") do
+      where changing(:slug, touching?: true)
+      message "That address is taken by huddlz"
     end
 
     validate Huddlz.TimeZone.Validation do
@@ -444,10 +509,17 @@ defmodule Huddlz.Communities.Group do
     end
   end
 
+  def active?(%{archived_at: nil}), do: true
+  def active?(_group), do: false
+
+  # Counts code points, as the name's length validation does.
   @doc false
   def valid_name_length?(name) do
-    String.length(to_string(name)) in @name_length
+    length(String.codepoints(to_string(name))) in @name_length
   end
+
+  @doc false
+  def slug_max_length, do: @slug_max_length
 
   attributes do
     attribute :archived_at, :utc_datetime_usec, public?: true
@@ -486,6 +558,8 @@ defmodule Huddlz.Communities.Group do
     attribute :slug, :string do
       allow_nil? false
       public? true
+      # Not trimmed: a slug is judged exactly as it was given.
+      constraints trim?: false
     end
 
     attribute :latitude, :float do
@@ -547,6 +621,20 @@ defmodule Huddlz.Communities.Group do
   end
 
   calculations do
+    calculate :owned_by_me, :boolean do
+      public? true
+      description "Whether the current caller owns this group"
+      calculation expr(not is_nil(^actor(:id)) and owner_id == ^actor(:id))
+    end
+
+    calculate :image_url, :string do
+      public? true
+      sortable? false
+      filterable? false
+      description "Absolute URL for the group's current image; null without one"
+      calculation Huddlz.Communities.Group.Calculations.ImageUrl
+    end
+
     calculate :search_relevance, :float do
       argument :query, :string, allow_nil?: false
 

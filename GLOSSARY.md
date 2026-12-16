@@ -48,7 +48,7 @@ An administrator's manual reversal of a suspension judged mistaken. It lets the 
 _Avoid_: Unban, reactivation
 
 **API key**:
-A secret a person creates, names and gives an expiry so software can act as them through the huddlz APIs, including the agent tools. It is shown once; revoking it, or suspending its owner, ends it immediately, and only a person with a confirmed address can create one.
+A secret a person creates, names and gives an expiry so software can act as them through the huddlz APIs, including the agent tools. It is shown once; revoking it, or suspending its owner, ends it immediately, and only a person with a confirmed address can create one. Keys are created, listed and revoked by their owner signed in, never by software holding a key.
 _Avoid_: Token, access token, personal access token
 
 **Agent**:
@@ -57,6 +57,10 @@ _Avoid_: Bot, integration, app
 
 **Account report**:
 A confirmed member's request for administrators to review an account they can already see, including the organizer of a public huddl without joining its group or RSVPing, for spam or another concern. A report does not itself suspend the account; its details and the reporter's identity are available only to huddlz staff for review.
+
+**Block**:
+A person's private choice to stop seeing huddlz someone else organizes, made from a huddl whose organizer they can see. Blocked organizers' huddlz leave that person's discovery and group lists; huddlz they already RSVPed to and links they open still work. The blocked person is not told and loses nothing they could see before. A block is not a report.
+_Avoid_: Mute, ban
 
 ## Communities and places
 
@@ -114,6 +118,9 @@ The local scheduling context of a huddl. It comes from the huddl location for an
 **Huddl schedule**:
 The huddl's date and wall-clock time in its time zone. A recurring huddl retains its local wall-clock time across daylight-saving changes.
 
+**Recurring series**:
+The huddlz of one group that repeat weekly, every two weeks or monthly until an end date, all generated from the huddl that started the series. A series belongs to that huddl's group: only that group's huddlz are part of it, and its schedule is read, posted and changed for that group alone.
+
 **Search location**:
 The place that anchors a geographic huddl search, including its distance radius and local date boundaries. Without a search location, the viewer's browser time zone supplies those boundaries.
 
@@ -147,7 +154,7 @@ The administrator summary of growth, huddlz and participation across huddlz as a
 _Avoid_: Dashboard, analytics, stats page
 
 **Who's going**:
-The people with an RSVP to a huddl, shown on the huddl page and on the API only to people who are going themselves: anyone with an RSVP or a waitlist spot on that huddl. Everyone else sees the count. Group roles and administration grant no exception. After the huddl ends it is still the people who RSVPd, never who came.
+The people with an RSVP to a huddl, shown on the huddl page and on the API only to people who are going themselves: anyone with an RSVP or a waitlist spot on that huddl. Everyone else sees the count. A spot grants access to the list on a public huddl in an active public group. On members-only huddlz and in archived groups, its holder also needs a current membership. Group roles and administration grant no exception. After the huddl ends it is still the people who RSVPd, never who came.
 _Avoid_: Attendee list, attendees (for the people; "attendee" stays the API resource name), who attended
 
 **Activity**:

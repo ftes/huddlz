@@ -40,6 +40,16 @@ defmodule Huddlz.Communities.GroupMembershipPermissionsTest do
     }
   end
 
+  test "membership management requires a purpose-built action", %{
+    verified: owner,
+    private_group: group
+  } do
+    membership = Huddlz.Communities.get_membership_in_group!(group.id, actor: owner)
+
+    refute Ash.can?({GroupMember, :create}, owner)
+    refute Ash.can?({membership, :destroy}, owner)
+  end
+
   describe "join_group action" do
     test "user cannot join private group", %{regular: user, private_group: group} do
       assert {:error, %Ash.Error.Forbidden{}} =
@@ -236,6 +246,23 @@ defmodule Huddlz.Communities.GroupMembershipPermissionsTest do
   end
 
   describe "remove_member action" do
+    test "removal permission is scoped to the membership's group", %{
+      verified: owner,
+      public_group: group,
+      regular: member,
+      outsider: other_owner
+    } do
+      other_group = generate(group(actor: other_owner))
+
+      membership =
+        generate(group_member(group_id: other_group.id, user_id: member.id, actor: other_owner))
+
+      refute Ash.can?(
+               {membership, :remove_member, %{group_id: group.id, user_id: member.id}},
+               owner
+             )
+    end
+
     test "owner can remove member", %{public_group: group, verified: owner, regular: member} do
       # Add user as member
       {:ok, membership} =

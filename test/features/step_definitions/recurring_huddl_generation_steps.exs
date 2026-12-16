@@ -5,11 +5,14 @@ defmodule RecurringHuddlGenerationSteps do
   import ExUnit.Assertions
   import Huddlz.Generator
 
+  alias Ecto.Migration.Runner
   alias Huddlz.Communities
   alias Huddlz.Communities.Huddl
   alias Huddlz.Communities.HuddlCoverImage
   alias Huddlz.Communities.Workers.RegenerateRecurringSeries
   alias Huddlz.Notifications
+  alias Huddlz.Repo
+  alias Huddlz.Repo.Migrations.BaselineSeriesFailureNotices
   alias Huddlz.Storage
 
   step "a weekly recurring virtual huddl with a cover image", context do
@@ -35,6 +38,55 @@ defmodule RecurringHuddlGenerationSteps do
     create_recurring_huddl(context, max_attendees: capacity)
   end
 
+  step "an organizer created a weekly series in a private group", context do
+    owner = generate(user())
+    organizer = generate(user())
+
+    {group, [membership]} =
+      generate_group_with_members(
+        owner: owner,
+        group: [is_public: false],
+        members: [%{user: organizer, role: :organizer}]
+      )
+
+    huddl =
+      generate(
+        huddl(
+          group_id: group.id,
+          actor: organizer,
+          date: Date.add(eastern_today(), 1),
+          is_recurring: true,
+          frequency: "weekly",
+          repeat_until: Date.add(eastern_today(), 15)
+        )
+      )
+
+    Map.merge(context, %{owner: owner, organizer: organizer, membership: membership, huddl: huddl})
+  end
+
+  step "the series creator left the group", context do
+    :ok = Communities.leave_group!(context.membership, actor: context.organizer)
+    context
+  end
+
+  step "the group owner RSVPs to both dates", context do
+    for occurrence <- future_occurrences(context.huddl) do
+      Communities.rsvp_huddl!(occurrence, actor: context.owner)
+    end
+
+    context
+  end
+
+  step "the former organizer is absent from both guest lists", context do
+    for occurrence <- future_occurrences(context.huddl) do
+      guests = Communities.list_huddl_attendees!(occurrence.id, actor: context.owner)
+      assert Enum.any?(guests, &(&1.user_id == context.owner.id))
+      refute Enum.any?(guests, &(&1.user_id == context.organizer.id))
+    end
+
+    context
+  end
+
   step "a weekly recurring huddl", context do
     create_recurring_huddl(context)
   end
@@ -46,7 +98,7 @@ defmodule RecurringHuddlGenerationSteps do
         virtual_link: "https://meet.example.com/failure"
       )
 
-    Huddlz.Repo.update_all(
+    Repo.update_all(
       from(h in "huddlz", where: h.id == type(^context.huddl.id, Ecto.UUID)),
       set: [virtual_link: nil]
     )
@@ -66,16 +118,75 @@ defmodule RecurringHuddlGenerationSteps do
   end
 
   step "its final recurring generation attempt runs", context do
-    job = %Oban.Job{
-      args: %{"huddl_id" => context.huddl.id},
-      attempt: 3,
-      max_attempts: 3
-    }
+    run_final_attempt(context.huddl)
+    context
+  end
 
-    assert_raise Ash.Error.Invalid, fn ->
-      RegenerateRecurringSeries.perform(job)
+  step "the organizer was notified of its final failure before restart recovery was deployed",
+       context do
+    generation = generation_job(context.huddl)
+    run_final_attempt(context.huddl)
+
+    # The previous worker queued the notice without writing job metadata.
+    Repo.update_all(generation, set: [meta: %{}])
+
+    version = 20_261_201_230_000
+
+    unless Code.ensure_loaded?(BaselineSeriesFailureNotices) do
+      Code.require_file("priv/repo/migrations/#{version}_baseline_series_failure_notices.exs")
     end
 
+    Runner.run(
+      Repo,
+      Repo.config(),
+      version,
+      BaselineSeriesFailureNotices,
+      :forward,
+      :up,
+      :up,
+      log: false
+    )
+
+    context
+  end
+
+  step "a restart interrupts its final generation attempt", context do
+    generation = generation_job(context.huddl)
+    job = Repo.one!(generation)
+
+    Repo.update_all(generation,
+      set: [
+        state: "executing",
+        attempt: job.max_attempts,
+        attempted_at: DateTime.add(DateTime.utc_now(), -2, :hour)
+      ]
+    )
+
+    assert {:ok, [%{state: "discarded"}]} =
+             Oban.Engine.rescue_jobs(Oban.config(), Oban.Job, rescue_after: :timer.hours(1))
+
+    context
+  end
+
+  step "discarded generation jobs are checked twice", context do
+    cron = Application.fetch_env!(:huddlz, Oban)[:plugins][Oban.Plugins.Cron][:crontab]
+    reporter = Huddlz.Communities.Workers.ReportDiscardedSeries
+    assert Enum.any?(cron, &match?({_schedule, ^reporter}, &1))
+
+    for _tick <- 1..2 do
+      reporter.new(%{}) |> Oban.insert!()
+      assert %{success: 1} = Oban.drain_queue(queue: :default)
+    end
+
+    context
+  end
+
+  step "the organizer cancels it before its occurrences are generated", context do
+    Map.put(context, :huddl, Communities.cancel_huddl!(context.huddl, nil, actor: context.owner))
+  end
+
+  step "no future occurrences should exist", context do
+    assert future_occurrences(context.huddl) == []
     context
   end
 
@@ -122,11 +233,29 @@ defmodule RecurringHuddlGenerationSteps do
     assert {:ok, %{results: notifications}} =
              Notifications.list_for_user(actor: context.owner, page: [limit: 10])
 
-    assert Enum.any?(
-             notifications,
-             &(&1.trigger == "recurring_huddl_generation_failed")
-           )
+    assert 1 ==
+             Enum.count(
+               notifications,
+               &(&1.trigger == "recurring_huddl_generation_failed")
+             )
 
+    assert 1 ==
+             Repo.aggregate(
+               from(j in Oban.Job,
+                 where: j.args["trigger"] == "recurring_huddl_generation_failed",
+                 where: j.args["user_id"] == ^context.owner.id
+               ),
+               :count
+             )
+
+    context
+  end
+
+  step "the organizer should receive no recurring generation failure notification", context do
+    assert {:ok, %{results: notices}} =
+             Notifications.list_for_user(actor: context.owner, page: [limit: 10])
+
+    refute Enum.any?(notices, &(&1.trigger == "recurring_huddl_generation_failed"))
     context
   end
 
@@ -180,7 +309,7 @@ defmodule RecurringHuddlGenerationSteps do
   step "the attendee should retain their RSVP to the same March occurrence", context do
     march = monthly_occurrence(context.huddl, 3)
     assert march.id == context.march.id
-    attendees = Communities.list_huddl_attendees!(march.id, actor: context.owner)
+    attendees = Communities.list_huddl_attendees!(march.id, actor: context.attendee)
     assert Enum.any?(attendees, &(&1.user_id == context.attendee.id))
     context
   end
@@ -205,10 +334,10 @@ defmodule RecurringHuddlGenerationSteps do
               creator_id: owner.id,
               actor: owner,
               group_location_id: address_book_location_id(group.id),
-              date: Date.add(Date.utc_today(), 1),
+              date: Date.add(eastern_today(), 1),
               is_recurring: true,
               frequency: "weekly",
-              repeat_until: Date.add(Date.utc_today(), 15)
+              repeat_until: Date.add(eastern_today(), 15)
             ],
             opts
           )
@@ -241,6 +370,19 @@ defmodule RecurringHuddlGenerationSteps do
     context
   end
 
+  defp run_final_attempt(huddl) do
+    generation = generation_job(huddl)
+    job = Repo.one!(generation)
+    Repo.update_all(generation, set: [attempt: job.max_attempts - 1])
+    Oban.drain_queue(queue: :default)
+    assert Repo.reload!(job).state == "discarded"
+  end
+
+  defp generation_job(huddl) do
+    worker = Oban.Worker.to_string(RegenerateRecurringSeries)
+    from(j in Oban.Job, where: j.worker == ^worker and j.args["huddl_id"] == ^huddl.id)
+  end
+
   defp perform_job(huddl) do
     RegenerateRecurringSeries.perform(%Oban.Job{
       args: %{"huddl_id" => huddl.id},
@@ -253,6 +395,7 @@ defmodule RecurringHuddlGenerationSteps do
     Huddl
     |> Ash.Query.for_read(:siblings_in_series, %{
       huddl_template_id: huddl.huddl_template_id,
+      group_id: huddl.group_id,
       starting_after: huddl.starts_at
     })
     |> Ash.read!(authorize?: false)

@@ -17,6 +17,7 @@ defmodule HuddlzWeb.ProfileLive.ApiKeys do
   alias HuddlzWeb.Layouts
 
   @expiry_choices [{"30", "30 days"}, {"90", "90 days"}, {"365", "1 year"}]
+  @expiry_values Enum.map(@expiry_choices, &elem(&1, 0))
   @default_expiry "90"
 
   on_mount {HuddlzWeb.LiveUserAuth, :live_user_required}
@@ -31,6 +32,7 @@ defmodule HuddlzWeb.ProfileLive.ApiKeys do
          |> assign(:page_title, "API keys")
          |> assign(:mode, :list)
          |> assign(:revoking, nil)
+         |> assign(:can_create?, Ash.can?({ApiKey, :create}, socket.assigns.current_user))
          |> stream_configure(:keys, dom_id: &"api-key-#{&1.id}")
          |> load_keys()}
 
@@ -43,6 +45,11 @@ defmodule HuddlzWeb.ProfileLive.ApiKeys do
   end
 
   @impl true
+  def handle_event(event, _params, %{assigns: %{impersonation: viewing}} = socket)
+      when not is_nil(viewing) and event in ["new_key", "ask_revoke", "revoke", "remove"] do
+    {:noreply, socket}
+  end
+
   def handle_event("new_key", _params, socket) do
     {:noreply, socket |> assign(:mode, :create) |> assign_form(@default_expiry)}
   end
@@ -51,14 +58,14 @@ defmodule HuddlzWeb.ProfileLive.ApiKeys do
     {:noreply, socket |> assign(:mode, :list) |> load_keys()}
   end
 
-  def handle_event("validate", %{"api_key" => params}, socket) do
-    {expiry, params} = Map.pop(params, "expires_in_days", @default_expiry)
+  def handle_event("validate", %{"api_key" => params}, %{assigns: %{mode: :create}} = socket) do
+    {expiry, params} = pop_expiry(params)
     form = AshPhoenix.Form.validate(socket.assigns.form, params)
     {:noreply, socket |> assign(:form, form) |> assign(:expiry, expiry)}
   end
 
-  def handle_event("create", %{"api_key" => params}, socket) do
-    {expiry, params} = Map.pop(params, "expires_in_days", @default_expiry)
+  def handle_event("create", %{"api_key" => params}, %{assigns: %{mode: :create}} = socket) do
+    {expiry, params} = pop_expiry(params)
     params = Map.put(params, "expires_at", expires_at(expiry))
 
     case AshPhoenix.Form.submit(socket.assigns.form, params: params) do
@@ -70,6 +77,12 @@ defmodule HuddlzWeb.ProfileLive.ApiKeys do
       {:error, form} ->
         {:noreply, socket |> assign(:form, form) |> assign(:expiry, expiry)}
     end
+  end
+
+  # Only an open form takes form events: the list has none, and the form that
+  # made the key now on show must not make a second one.
+  def handle_event(event, _params, socket) when event in ["validate", "create"] do
+    {:noreply, socket}
   end
 
   # The list leaves the page while a key is being created, so its stream is
@@ -139,9 +152,16 @@ defmodule HuddlzWeb.ProfileLive.ApiKeys do
     socket |> assign(:form, form) |> assign(:expiry, expiry)
   end
 
+  defp pop_expiry(params) do
+    case Map.pop(params, "expires_in_days") do
+      {days, rest} when days in @expiry_values -> {days, rest}
+      {_other, rest} -> {@default_expiry, rest}
+    end
+  end
+
   defp expires_at(expiry) do
-    days = if expiry in Enum.map(@expiry_choices, &elem(&1, 0)), do: expiry, else: @default_expiry
-    DateTime.add(DateTime.utc_now(), String.to_integer(days) * 86_400, :second)
+    {:ok, expires_at} = ApiKey.Expiry.from_days(expiry)
+    expires_at
   end
 
   @impl true
@@ -167,7 +187,12 @@ defmodule HuddlzWeb.ProfileLive.ApiKeys do
       </div>
 
       <div class="settings-stack">
-        <.keys_panel :if={@mode == :list} keys={@streams.keys} key_count={@key_count} />
+        <.keys_panel
+          :if={@mode == :list}
+          keys={@streams.keys}
+          key_count={@key_count}
+          can_create?={@can_create?}
+        />
         <.create_panel :if={@mode == :create} form={@form} expiry={@expiry} choices={@expiry_choices} />
         <.shown_panel :if={match?({:shown, _, _}, @mode)} mode={@mode} />
       </div>
@@ -179,6 +204,7 @@ defmodule HuddlzWeb.ProfileLive.ApiKeys do
 
   attr :keys, :any, required: true
   attr :key_count, :integer, required: true
+  attr :can_create?, :boolean, required: true
 
   defp keys_panel(assigns) do
     ~H"""
@@ -186,22 +212,36 @@ defmodule HuddlzWeb.ProfileLive.ApiKeys do
       <div class="panel-head">
         <div>
           <h2 id="api-keys-title">Your keys</h2>
-          <div class="panel-sub">
+          <div :if={@can_create?} class="panel-sub">
             A key acts as you. Each one is shown once and can be revoked any time.
           </div>
+          <div :if={!@can_create?} id="api-keys-no-create" class="panel-sub">
+            Keys can't be created while viewing as someone else. Only the account holder can revoke keys.
+          </div>
         </div>
-        <.button id="new-api-key-button" variant={:primary} type="button" phx-click="new_key">
+        <.button
+          :if={@can_create?}
+          id="new-api-key-button"
+          variant={:primary}
+          type="button"
+          phx-click="new_key"
+        >
           Create key
         </.button>
       </div>
 
       <.empty_state :if={@key_count == 0} id="api-keys-empty" icon="hero-key" title="No keys yet">
-        Create one when you want an agent or a script to use huddlz for you.
+        <%= if @can_create? do %>
+          Create one when you want an agent or a script to use huddlz for you.
+        <% else %>
+          This person has not created a key.
+        <% end %>
       </.empty_state>
 
       <ul
         id="api-keys"
-        class={["row-list api-key-list", @key_count == 0 && "hidden"]}
+        class="row-list api-key-list"
+        hidden={@key_count == 0}
         aria-label="Your keys"
         phx-update="stream"
       >
@@ -214,7 +254,7 @@ defmodule HuddlzWeb.ProfileLive.ApiKeys do
             <div class="row-desc">{key_meta(key)}</div>
           </div>
           <.button
-            :if={!expired?(key)}
+            :if={@can_create? and !expired?(key)}
             type="button"
             class="btn-sm"
             phx-click="ask_revoke"
@@ -223,7 +263,7 @@ defmodule HuddlzWeb.ProfileLive.ApiKeys do
             Revoke
           </.button>
           <.button
-            :if={expired?(key)}
+            :if={@can_create? and expired?(key)}
             type="button"
             class="btn-sm"
             phx-click="remove"
@@ -280,9 +320,7 @@ defmodule HuddlzWeb.ProfileLive.ApiKeys do
             </label>
           </div>
           <p class="form-help">
-            Expires {format_date(
-              DateTime.add(DateTime.utc_now(), String.to_integer(@expiry) * 86_400)
-            )}. You can revoke it sooner.
+            Expires {format_date(expires_at(@expiry))}. You can revoke it sooner.
           </p>
         </fieldset>
       </div>

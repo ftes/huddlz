@@ -23,8 +23,8 @@ defmodule Huddlz.Communities.GroupMember do
       create :join_group, :join_group
       destroy :leave_group, :leave_group
       create :add_member, :add_member
-      destroy :remove_member, :remove_member
-      update :change_member_role, :change_role
+      destroy :remove_member, :remove_member, read_action: :read_roster
+      update :change_member_role, :change_role, read_action: :read_roster
     end
   end
 
@@ -40,7 +40,7 @@ defmodule Huddlz.Communities.GroupMember do
       delete :leave_group
       post :add_member, route: "/add"
       route :delete, "/remove", :remove_member_by_ids
-      patch :change_role, route: "/role"
+      patch :change_role, route: "/role", read_action: :read_role_target
     end
   end
 
@@ -58,10 +58,12 @@ defmodule Huddlz.Communities.GroupMember do
     mixin {Huddlz.Audit.Version, :mixin, []}
   end
 
-  alias Huddlz.Communities.GroupMember.Checks.GroupMember
+  alias Huddlz.Communities.GroupLock
   alias Huddlz.Communities.GroupMember.Checks.GroupOrganizer
   alias Huddlz.Communities.GroupMember.Checks.GroupOwner
   alias Huddlz.Communities.GroupMember.Checks.PublicGroup
+
+  @owner_leave_message "owners cannot leave their own group; transfer ownership first"
 
   postgres do
     table "group_members"
@@ -77,10 +79,16 @@ defmodule Huddlz.Communities.GroupMember do
   end
 
   actions do
-    defaults [:create, :read, :destroy]
+    defaults [:read, :destroy]
+
+    create :create do
+      primary? true
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:actor, :user_id]}
+    end
 
     create :add_member do
       change Huddlz.Communities.Changes.RequireActiveGroup
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:actor, :user_id]}
       description "Add a user to a group"
 
       argument :group_id, :uuid do
@@ -109,6 +117,8 @@ defmodule Huddlz.Communities.GroupMember do
     end
 
     create :add_owner do
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:actor, :user_id]}
+
       description """
       Internal helper used by group creation and Group.:transfer_ownership to
       add the owner as an :owner member. Always forbidden by policy — callers
@@ -132,6 +142,7 @@ defmodule Huddlz.Communities.GroupMember do
 
     create :accept_invitation do
       change Huddlz.Communities.Changes.RequireActiveGroup
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:actor, :user_id]}
 
       description """
       Internal helper used only after a GroupInvitation acceptance has been
@@ -159,6 +170,7 @@ defmodule Huddlz.Communities.GroupMember do
 
     destroy :remove_member do
       change Huddlz.Communities.Changes.RequireActiveGroup
+      change Huddlz.Communities.GroupMember.Changes.DecideUnderGroupLock
       description "Remove a user from a group"
       require_atomic? false
 
@@ -179,6 +191,7 @@ defmodule Huddlz.Communities.GroupMember do
 
       change Huddlz.Communities.GroupMember.Changes.NotifyRemoved
       change Huddlz.Communities.GroupMember.Changes.CloseDropInReminder
+      change Huddlz.Communities.GroupMember.Changes.ReleaseMembersOnlySpots
     end
 
     action :remove_member_by_ids, :struct do
@@ -198,6 +211,7 @@ defmodule Huddlz.Communities.GroupMember do
 
     update :change_role do
       change Huddlz.Communities.Changes.RequireActiveGroup
+      change Huddlz.Communities.GroupMember.Changes.DecideUnderGroupLock
 
       description "Change a member's role within a group (owner only). Cannot promote to :owner — use Group.:transfer_ownership."
 
@@ -226,6 +240,7 @@ defmodule Huddlz.Communities.GroupMember do
 
     create :join_group do
       change Huddlz.Communities.Changes.RequireActiveGroup
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:actor]}
       description "Join a group as a regular member as the current actor"
 
       argument :group_id, :uuid do
@@ -247,12 +262,28 @@ defmodule Huddlz.Communities.GroupMember do
       description "Leave a group (member removes themselves; owners must transfer ownership first)"
       require_atomic? false
 
-      # Keep this invariant even for trusted internal calls that bypass authorization.
-      validate attribute_does_not_equal(:role, :owner) do
-        message "owners cannot leave their own group; transfer ownership first"
-      end
+      validate attribute_does_not_equal(:role, :owner), message: @owner_leave_message
+
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:user_id]}
+      change before_action(&GroupLock.reserve_for_leave/2)
+      change get_and_lock("FOR UPDATE")
+
+      # A transfer can commit after the initial validation and authorization.
+      validate attribute_does_not_equal(:role, :owner),
+        before_action?: true,
+        message: @owner_leave_message
 
       change Huddlz.Communities.GroupMember.Changes.CloseDropInReminder
+      change Huddlz.Communities.GroupMember.Changes.ReleaseMembersOnlySpots
+    end
+
+    read :read_roster do
+      description "Look up a visible roster entry for membership management."
+      filter expr(is_nil(user.suspended_at))
+    end
+
+    read :read_role_target do
+      filter expr(id == ^context(:membership_id) and is_nil(user.suspended_at))
     end
 
     read :get_by_group do
@@ -300,21 +331,21 @@ defmodule Huddlz.Communities.GroupMember do
     end
 
     # Internal-only — must be called with `authorize?: false`.
-    policy action(:add_owner) do
-      forbid_if always()
-    end
-
-    policy action(:accept_invitation) do
+    policy action([:create, :destroy, :add_owner, :accept_invitation, :set_role]) do
       forbid_if always()
     end
 
     # Owners may remove organizers or members, but never the owner. Organizers
     # may remove regular members only.
     policy action(:remove_member) do
+      forbid_unless expr(group_id == ^arg(:group_id) and user_id == ^arg(:user_id))
       forbid_if expr(role == :owner)
-      authorize_if GroupOwner
+      authorize_if expr(group.owner_id == ^actor(:id))
       forbid_if expr(role != :member)
-      authorize_if GroupOrganizer
+
+      authorize_if expr(
+                     exists(group.group_members, user_id == ^actor(:id) and role == :organizer)
+                   )
     end
 
     # Group owners can change a member's role, but never their own.
@@ -323,16 +354,9 @@ defmodule Huddlz.Communities.GroupMember do
       authorize_if expr(group.owner_id == ^actor(:id))
     end
 
-    # Internal-only — must be called with `authorize?: false`.
-    policy action(:set_role) do
-      forbid_if always()
-    end
-
-    # The remove-by-ids wrapper authorizes by delegating to :remove_member
-    # internally. Allow any authenticated actor through this gate; the inner
-    # destroy is the real check.
+    # The wrapper authorizes both the roster lookup and the removal as the caller.
     policy action(:remove_member_by_ids) do
-      authorize_if actor_present()
+      authorize_if always()
     end
 
     # Users can join public groups
@@ -354,13 +378,9 @@ defmodule Huddlz.Communities.GroupMember do
       authorize_if relates_to_actor_via(:user)
     end
 
-    policy action(:get_by_group) do
-      authorize_if GroupOwner
-      authorize_if GroupOrganizer
-      authorize_if GroupMember
-
-      # Explicitly forbid everyone else (non-members cannot see member lists)
-      forbid_if always()
+    policy action([:get_by_group, :read_roster, :read_role_target]) do
+      authorize_if expr(group.owner_id == ^actor(:id))
+      authorize_if expr(exists(group.group_members, user_id == ^actor(:id)))
     end
 
     policy action(:get_by_user) do

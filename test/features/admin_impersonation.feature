@@ -41,6 +41,11 @@ Feature: Administrators troubleshoot as a user instead of editing as one
     When I visit "/groups/impersonation-portland-elixir/edit"
     Then I am told I cannot edit "Impersonation Portland Elixir"
 
+  Scenario: Viewing as a member grants access only in that browser session
+    Given I am viewing huddlz as "member554@example.com"
+    Then my viewing credential is refused by the APIs and agent tools
+    And the sidebar shows me as "Member Maya"
+
   Scenario: Stopping returns the administrator to their own session
     Given I am viewing huddlz as "member554@example.com"
     When I stop viewing as "Member Maya"
@@ -99,3 +104,42 @@ Feature: Administrators troubleshoot as a user instead of editing as one
     And every page says I am viewing as "Maya Updated"
     When I stop viewing as "Maya Updated"
     Then I am on the users page
+
+  Scenario: An administrator viewing as someone cannot create an API key for them
+    Given I am viewing huddlz as "member554@example.com"
+    When I visit "/profile/api-keys"
+    Then I should see "Keys can't be created while viewing as someone else"
+    And I am not offered to create an API key
+    When I visit "/help/agents"
+    Then I am not offered to create an API key
+
+  Scenario: A viewing that ended elsewhere leaves nobody signed in
+    Given I am viewing huddlz as "member554@example.com"
+    When that viewing is ended without my browser
+    And I visit "/profile/api-keys"
+    Then I am asked to sign in
+    When I visit "/agenda"
+    Then I am asked to sign in
+
+  @viewing_personal_actions
+  Scenario: Reports and blocks belong to the person viewing their own account
+    Given I am viewing huddlz as "member554@example.com"
+    When I visit "/groups/impersonation-portland-elixir"
+    Then I should see "Only the account holder can report or block people."
+    And I should not see "Report account"
+
+  @viewing_credentials
+  Scenario: A member's sign-in settings belong to them
+    Given I am viewing huddlz as "member554@example.com"
+    When I visit "/profile"
+    Then I should see "Only the account holder can change sign-in settings."
+    And I should not see "Set password"
+    And I should not see "Change email"
+
+  @viewing_demotion
+  Scenario: Losing administrator access ends a viewing on the open page
+    Given I am viewing huddlz as "member554@example.com"
+    And I visit "/profile"
+    When the admin "other554@example.com" updates "admin554@example.com" to role "user"
+    Then the page I have open says "Sign in"
+    And the record shows "admin554@example.com" viewed as "member554@example.com" and stopped

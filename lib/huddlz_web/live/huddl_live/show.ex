@@ -9,9 +9,12 @@ defmodule HuddlzWeb.HuddlLive.Show do
   alias Huddlz.Accounts.ConfirmationDestination
   alias Huddlz.Accounts.User
   alias Huddlz.Communities
+  alias Huddlz.Communities.Group
   alias Huddlz.Communities.GroupMember
+  alias Huddlz.Communities.Huddl
   alias Huddlz.Storage.HuddlCoverImages
   alias Huddlz.Storage.HuddlPhotos
+  alias Huddlz.Storage.ImageUpload
   alias HuddlzWeb.AuthReturnTo
   alias HuddlzWeb.Avatar
   alias HuddlzWeb.Components.Modal
@@ -32,6 +35,9 @@ defmodule HuddlzWeb.HuddlLive.Show do
 
   @huddl_loads [
     :status,
+    :in_series,
+    :gallery_visible,
+    :viewer_organizes_group,
     :rsvp_count,
     :waitlist_count,
     :at_capacity,
@@ -39,7 +45,7 @@ defmodule HuddlzWeb.HuddlLive.Show do
     :display_image_url,
     :turnout_total,
     :show_rate,
-    :group_location,
+    :location_name,
     group: [:member_count, :current_image_url],
     creator: [:current_profile_picture_url]
   ]
@@ -67,8 +73,8 @@ defmodule HuddlzWeb.HuddlLive.Show do
 
   @impl true
   def handle_params(%{"group_slug" => group_slug, "id" => id}, _, socket) do
-    case get_huddl(id, group_slug, socket.assigns.current_user) do
-      {:ok, huddl} ->
+    case Communities.get_huddl(id, load: @huddl_loads, actor: socket.assigns.current_user) do
+      {:ok, %{group: %{slug: ^group_slug}} = huddl} ->
         ConfirmationDestination.remember(
           socket.assigns.current_user,
           ~p"/groups/#{group_slug}/huddlz/#{id}"
@@ -76,10 +82,7 @@ defmodule HuddlzWeb.HuddlLive.Show do
 
         {:noreply, assign_huddl(socket, huddl)}
 
-      {:error, :not_found} ->
-        not_found!()
-
-      {:error, :not_authorized} ->
+      _ ->
         not_found!()
     end
   end
@@ -232,13 +235,13 @@ defmodule HuddlzWeb.HuddlLive.Show do
             </div>
 
             <p :if={@photo_count == 0} class="huddl-photos-empty">
-              {if @huddl.group.archived_at,
-                do: "No photos were shared.",
-                else: "No photos yet — be the first to share one!"}
+              {if @can_change_photos,
+                do: "No photos yet — be the first to share one!",
+                else: "No photos were shared."}
             </p>
 
             <form
-              :if={is_nil(@huddl.group.archived_at)}
+              :if={@can_change_photos}
               id="huddl-photo-upload-form"
               phx-submit="upload_photos"
               phx-change="validate_photos"
@@ -319,8 +322,8 @@ defmodule HuddlzWeb.HuddlLive.Show do
                 <span class="photo-credit">{photo.uploader.display_name || "Member"}</span>
                 <button
                   :if={
-                    is_nil(@huddl.group.archived_at) &&
-                      (photo.uploader_id == @current_user.id || @huddl.creator_id == @current_user.id)
+                    @can_change_photos &&
+                      (photo.uploader_id == @current_user.id || @huddl.viewer_organizes_group)
                   }
                   type="button"
                   id={"delete-photo-#{photo.id}"}
@@ -406,7 +409,9 @@ defmodule HuddlzWeb.HuddlLive.Show do
               </svg>
               <div>
                 <div class="label">When</div>
-                <div id="huddl-schedule-fact" class="value">{format_fact_when(@huddl)}</div>
+                <div id="huddl-schedule-fact" class="value">
+                  {HuddlzWeb.HuddlSchedule.format_range(@huddl)}
+                </div>
               </div>
             </li>
 
@@ -426,8 +431,8 @@ defmodule HuddlzWeb.HuddlLive.Show do
               <div>
                 <div class="label">Where</div>
                 <div class="value">
-                  <span :if={@huddl.group_location && @huddl.group_location.name} class="block">
-                    {@huddl.group_location.name}
+                  <span :if={@huddl.location_name} class="block">
+                    {@huddl.location_name}
                   </span>
                   <span class="whitespace-pre-line">{@huddl.physical_location}</span>
                   <a
@@ -706,7 +711,7 @@ defmodule HuddlzWeb.HuddlLive.Show do
               <strong>{@huddl.title}</strong> will be permanently deleted. All RSVPs will be
               canceled, and everyone who RSVP'd will be notified.
             </p>
-            <p :if={@huddl.huddl_template_id} class="delete-confirm-series-note">
+            <p :if={@huddl.in_series} class="delete-confirm-series-note">
               This deletes only the selected occurrence. Other occurrences in the recurring
               series will remain.
             </p>
@@ -1119,6 +1124,14 @@ defmodule HuddlzWeb.HuddlLive.Show do
             ],
        do: "Choose a JPG, PNG, or WebP image."
 
+  defp photo_upload_error_to_string({reason, _limit} = budget)
+       when reason in [:side_too_long, :too_many_pixels],
+       do: ImageUpload.budget_message(budget)
+
+  defp photo_upload_error_to_string(reason)
+       when reason in [:too_many_frames, :too_many_scans, :decode_timeout, :upload_busy],
+       do: ImageUpload.budget_message(reason)
+
   defp photo_upload_error_to_string(:too_many_files), do: "Choose up to 10 photos at a time."
   defp photo_upload_error_to_string(_), do: "Could not save this photo. Please try again."
 
@@ -1217,7 +1230,7 @@ defmodule HuddlzWeb.HuddlLive.Show do
   end
 
   @impl true
-  def handle_event("upload_photos", _params, %{assigns: %{can_view_photos: false}} = socket) do
+  def handle_event("upload_photos", _params, %{assigns: %{can_change_photos: false}} = socket) do
     {:noreply, socket}
   end
 
@@ -1420,82 +1433,97 @@ defmodule HuddlzWeb.HuddlLive.Show do
     {:noreply, refresh_attendance(socket, huddl, socket.assigns.current_user)}
   end
 
-  defp get_huddl(id, group_slug, user) do
-    case Communities.get_huddl(id, load: @huddl_loads, actor: user) do
-      {:ok, %{group: %{slug: ^group_slug}} = huddl} ->
-        {:ok, huddl}
-
-      {:ok, _} ->
-        {:error, :not_found}
-
-      {:error, %Ash.Error.Query.NotFound{}} ->
-        {:error, :not_found}
-
-      {:error, _} ->
-        {:error, :not_authorized}
-    end
+  def handle_info({:huddl_ended, id}, %{assigns: %{huddl: %{id: id} = huddl}} = socket) do
+    {:noreply, refresh_attendance(socket, huddl, socket.assigns.current_user)}
   end
 
-  defp reload_huddl(huddl, user) do
-    Communities.get_huddl(huddl.id, load: @huddl_loads, actor: user)
+  def handle_info({:huddl_ended, _id}, socket), do: {:noreply, socket}
+
+  # Nothing is written when a huddl ends, so no change is broadcast. A page
+  # that is open across the end time reloads itself: the RSVP controls and
+  # the meeting link go, and the photos and the turnout prompt arrive.
+  @end_refresh_horizon :timer.hours(24)
+  @end_refresh_margin 500
+
+  defp refresh_when_ended(socket, huddl) do
+    if timer = socket.assigns[:end_refresh_timer], do: Process.cancel_timer(timer)
+
+    until_end = DateTime.diff(huddl.ends_at, DateTime.utc_now(), :millisecond)
+
+    timer =
+      if connected?(socket) and Huddl.published?(huddl) and not Huddl.cancelled?(huddl) and
+           until_end > 0 and
+           until_end < @end_refresh_horizon do
+        Process.send_after(self(), {:huddl_ended, huddl.id}, until_end + @end_refresh_margin)
+      end
+
+    assign(socket, :end_refresh_timer, timer)
   end
 
   defp refresh_attendance(socket, huddl, user) do
-    case reload_huddl(huddl, user) do
-      {:ok, reloaded} ->
+    case Communities.get_huddl(huddl.id, load: @huddl_loads, actor: user) do
+      {:ok, %{group: %{slug: slug}}} when slug != huddl.group.slug ->
+        push_patch(socket, to: ~p"/groups/#{slug}/huddlz/#{huddl.id}", replace: true)
+
+      {:ok, %{group: %{slug: _slug}} = reloaded} ->
         assign_huddl(socket, reloaded)
 
-      {:error, _} ->
-        socket
-        |> put_flash(:error, "This huddl is no longer available.")
-        |> push_navigate(to: ~p"/groups/#{huddl.group.slug}")
+      {:ok, _hidden_group} ->
+        unavailable_huddl(socket, user)
+
+      # Lost access: visit the page again so the fresh mount decides, as
+      # every page does when access changes. A transient failure keeps the
+      # page as it is.
+      {:error, error} ->
+        if unavailable?(error), do: HuddlzWeb.LiveUserAuth.revisit(socket), else: socket
     end
+  end
+
+  defp unavailable_huddl(socket, user) do
+    socket
+    |> put_flash(:error, "This huddl is no longer available.")
+    |> push_navigate(to: if(user, do: ~p"/agenda", else: ~p"/discover"))
   end
 
   defp assign_huddl(socket, huddl) do
     user = socket.assigns.current_user
     {attendance, waitlist_position} = attendance_info(huddl, user)
-
-    can_view_photos = can_view_photos?(huddl, user, attendance)
+    meta = huddl_meta(huddl)
 
     socket
     |> assign(:page_title, huddl.title)
-    |> assign(:meta, huddl_meta(huddl))
-    |> assign(:canonical_url, public_url(huddl))
+    |> assign(:meta, meta)
+    |> assign(:canonical_url, if(huddl.is_publicly_visible, do: meta.url))
     |> assign(:huddl, huddl)
-    |> assign(:can_view_photos, can_view_photos)
     |> assign(:attendance, attendance)
     |> assign(:waitlist_position, waitlist_position)
     |> assign(:going_visible, @going_visible)
+    |> refresh_when_ended(huddl)
     |> assign_going(huddl, user, attendance)
     |> assign_group_membership(huddl.group, user)
     |> assign_join_suggestion(huddl, attendance)
-    |> assign(
-      :can_edit_huddl,
-      is_nil(huddl.group.archived_at) && editable_lifecycle?(huddl) &&
-        Communities.can_update_huddl?(user, huddl)
-    )
+    |> assign(:can_edit_huddl, Huddl.editable_by?(huddl, user))
     |> assign(
       :can_copy_huddl,
-      is_nil(huddl.group.archived_at) &&
+      Group.active?(huddl.group) &&
         Communities.can_create_huddl?(user, %{group_id: huddl.group_id})
     )
     |> assign(
       :can_publish_huddl,
-      is_nil(huddl.group.archived_at) && huddl.lifecycle_state == :draft &&
+      Group.active?(huddl.group) && Huddl.draft?(huddl) &&
         Communities.can_publish_huddl?(user, huddl)
     )
     |> assign(
       :can_cancel_huddl,
-      is_nil(huddl.group.archived_at) && cancellable_lifecycle?(huddl) &&
+      Group.active?(huddl.group) && Huddl.cancellable?(huddl) &&
         Communities.can_cancel_huddl?(user, huddl)
     )
     |> assign(
       :can_delete_huddl,
-      is_nil(huddl.group.archived_at) && Communities.can_destroy_huddl?(user, huddl)
+      Group.active?(huddl.group) && Communities.can_destroy_huddl?(user, huddl)
     )
     |> assign_turnout(huddl, user)
-    |> load_photos(huddl, user, can_view_photos)
+    |> assign_gallery(huddl, user)
   end
 
   # The Hosted by card knows whether the viewer belongs to the group: a member
@@ -1545,7 +1573,7 @@ defmodule HuddlzWeb.HuddlLive.Show do
   defp suggestion_lead(_attendance), do: "You're going."
 
   defp joinable?(group, user) do
-    is_nil(group.archived_at) &&
+    Group.active?(group) &&
       Ash.can?({GroupMember, :join_group, %{group_id: group.id}}, user)
   end
 
@@ -1554,7 +1582,7 @@ defmodule HuddlzWeb.HuddlLive.Show do
   # page only reads it back.
   defp assign_turnout(socket, huddl, user) do
     can_see =
-      huddl.status == :completed && not is_nil(user) && is_nil(huddl.group.archived_at) &&
+      huddl.status == :completed && not is_nil(user) && Group.active?(huddl.group) &&
         Communities.can_record_turnout?(user, huddl)
 
     assign(socket, :can_see_turnout, can_see)
@@ -1590,15 +1618,6 @@ defmodule HuddlzWeb.HuddlLive.Show do
 
   defp previous_start(huddl),
     do: DateTime.shift_zone!(huddl.previous_starts_at, huddl.previous_time_zone)
-
-  defp public_url(
-         %{is_private: false, group: %{is_public: true, archived_at: nil}, lifecycle_state: state} =
-           huddl
-       )
-       when state in [:published, :completed, :cancelled],
-       do: huddl_meta(huddl).url
-
-  defp public_url(_huddl), do: nil
 
   # You see who's going only if you're going, so nobody else pays for the query.
   defp assign_going(socket, huddl, user, attendance)
@@ -1674,18 +1693,16 @@ defmodule HuddlzWeb.HuddlLive.Show do
     "#{event_type_label(huddl.event_type)} · #{HuddlStatus.label(huddl.status)}"
   end
 
-  defp editable_lifecycle?(%{lifecycle_state: :draft}), do: true
+  defp assign_gallery(socket, huddl, user) do
+    can_change_photos =
+      huddl.gallery_visible && Group.active?(huddl.group) &&
+        Communities.can_create_huddl_photo?(user, %{huddl_id: huddl.id})
 
-  defp editable_lifecycle?(%{lifecycle_state: :published, ends_at: ends_at}),
-    do: DateTime.after?(ends_at, DateTime.utc_now())
-
-  defp editable_lifecycle?(_huddl), do: false
-
-  defp can_view_photos?(%{status: :completed} = huddl, %{id: user_id}, attendance) do
-    attendance == :attending || huddl.creator_id == user_id
+    socket
+    |> assign(:can_view_photos, huddl.gallery_visible)
+    |> assign(:can_change_photos, can_change_photos)
+    |> load_photos(huddl, user, huddl.gallery_visible)
   end
-
-  defp can_view_photos?(_huddl, _user, _attendance), do: false
 
   defp load_photos(socket, huddl, user, true) do
     {:ok, photos} = Communities.list_huddl_photos(huddl.id, actor: user)
@@ -1752,11 +1769,6 @@ defmodule HuddlzWeb.HuddlLive.Show do
     end
   end
 
-  defp cancellable_lifecycle?(%{lifecycle_state: :published, ends_at: ends_at}),
-    do: DateTime.after?(ends_at, DateTime.utc_now())
-
-  defp cancellable_lifecycle?(_huddl), do: false
-
   defp event_type_label(:in_person), do: "In-person huddl"
   defp event_type_label(:virtual), do: "Online huddl"
   defp event_type_label(:hybrid), do: "Hybrid huddl"
@@ -1803,25 +1815,6 @@ defmodule HuddlzWeb.HuddlLive.Show do
   defp hero_location_segment(_), do: nil
 
   defp first_line(text), do: text |> String.split("\n", parts: 2) |> hd()
-
-  defp format_fact_when(huddl) do
-    starts_at = DateTime.shift_zone!(huddl.starts_at, huddl.time_zone)
-    ends_at = huddl.ends_at && DateTime.shift_zone!(huddl.ends_at, huddl.time_zone)
-
-    cond do
-      ends_at && same_day?(starts_at, ends_at) ->
-        "#{format_short_date(starts_at)} · #{format_time_only(starts_at)} – #{format_time_only(ends_at)} #{starts_at.zone_abbr}"
-
-      ends_at ->
-        "#{format_short_date(starts_at)} #{format_time_only(starts_at)} → #{format_short_date(ends_at)} #{format_time_only(ends_at)} #{starts_at.zone_abbr}"
-
-      true ->
-        "#{format_short_date(starts_at)} · #{format_time_only(starts_at)} #{starts_at.zone_abbr}"
-    end
-  end
-
-  defp same_day?(%DateTime{} = a, %DateTime{} = b),
-    do: DateTime.to_date(a) == DateTime.to_date(b)
 
   defp capacity_fact_label(%{status: :completed}), do: "RSVPs"
   defp capacity_fact_label(_), do: "Capacity"

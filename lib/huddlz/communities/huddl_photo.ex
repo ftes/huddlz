@@ -1,9 +1,10 @@
 defmodule Huddlz.Communities.HuddlPhoto do
   @moduledoc """
-  A photo shared to a huddl's post-huddl gallery by its creator or a
-  confirmed attendee, once the huddl has ended.
+  A photo shared to a huddl's post-huddl gallery by a group owner, organizer,
+  or confirmed attendee, once the huddl has ended.
   """
 
+  alias Ash.Error.Forbidden
   alias Huddlz.Storage.HuddlPhotos
 
   use Ash.Resource,
@@ -24,6 +25,7 @@ defmodule Huddlz.Communities.HuddlPhoto do
     end
 
     custom_indexes do
+      index [:thumbnail_path]
       index [:huddl_id, :inserted_at]
     end
   end
@@ -50,6 +52,7 @@ defmodule Huddlz.Communities.HuddlPhoto do
       primary? true
       accept [:filename, :content_type, :size_bytes, :storage_path, :thumbnail_path, :huddl_id]
 
+      change fn changeset, _ -> Ash.Changeset.before_action(changeset, &reauthorize/1) end
       change relate_actor(:uploader)
     end
 
@@ -70,7 +73,9 @@ defmodule Huddlz.Communities.HuddlPhoto do
       require_atomic? false
 
       change fn changeset, _context ->
-        Ash.Changeset.before_action(changeset, fn changeset ->
+        changeset
+        |> Ash.Changeset.before_action(&reauthorize/1)
+        |> Ash.Changeset.before_action(fn changeset ->
           record = changeset.data
 
           with :ok <- HuddlPhotos.delete(record.storage_path),
@@ -96,45 +101,17 @@ defmodule Huddlz.Communities.HuddlPhoto do
     end
 
     policy action(:create) do
-      description "Only the huddl's creator or a confirmed attendee can upload photos, after the huddl has ended"
-
-      forbid_unless expr(
-                      huddl.lifecycle_state == :completed or
-                        (huddl.lifecycle_state == :published and huddl.ends_at < now())
-                    )
-
-      authorize_if expr(huddl.creator_id == ^actor(:id))
-
-      authorize_if expr(
-                     exists(
-                       huddl.attendees,
-                       user_id == ^actor(:id) and is_nil(waitlisted_at)
-                     )
-                   )
+      authorize_if Huddlz.Communities.HuddlPhoto.Checks.CanSharePhoto
     end
 
     policy action_type(:read) do
-      description "Only the huddl's creator or a confirmed attendee can view photos, after the huddl has ended"
-
-      forbid_unless expr(
-                      huddl.lifecycle_state == :completed or
-                        (huddl.lifecycle_state == :published and huddl.ends_at < now())
-                    )
-
-      authorize_if expr(huddl.creator_id == ^actor(:id))
-
-      authorize_if expr(
-                     exists(
-                       huddl.attendees,
-                       user_id == ^actor(:id) and is_nil(waitlisted_at)
-                     )
-                   )
+      authorize_if expr(huddl.gallery_visible)
     end
 
     policy action(:destroy) do
-      description "A photo's uploader or the huddl's creator can delete it"
+      description "The uploader, group owner or a current organizer can delete a photo"
       authorize_if expr(uploader_id == ^actor(:id))
-      authorize_if expr(huddl.creator_id == ^actor(:id))
+      authorize_if expr(huddl.viewer_organizes_group)
     end
   end
 
@@ -205,4 +182,16 @@ defmodule Huddlz.Communities.HuddlPhoto do
   identities do
     identity :unique_storage_path, [:storage_path]
   end
+
+  # RequireActiveGroup has locked the same group row as roster changes. Check
+  # gallery access again before writing in case it changed while we waited.
+  defp reauthorize(%{context: %{private: %{authorize?: true} = private}} = changeset) do
+    if Ash.can?(changeset, private[:actor], maybe_is: false) do
+      changeset
+    else
+      Ash.Changeset.add_error(changeset, Forbidden.exception([]))
+    end
+  end
+
+  defp reauthorize(changeset), do: changeset
 end

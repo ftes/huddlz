@@ -55,7 +55,7 @@ defmodule Huddlz.Accounts.ProfilePicture do
         # No scheduler - triggered immediately via run_oban_trigger
         scheduler_cron false
         queue :profile_picture_cleanup
-        # Retry with exponential backoff (max_attempts defaults to 20)
+        max_attempts 3
         backoff :exponential
         log_final_error? true
         worker_module_name Huddlz.Workers.ProfilePictureCleanup
@@ -68,6 +68,7 @@ defmodule Huddlz.Accounts.ProfilePicture do
     repo Huddlz.Repo
 
     custom_indexes do
+      index [:thumbnail_path]
       index [:user_id, :inserted_at]
     end
   end
@@ -76,12 +77,14 @@ defmodule Huddlz.Accounts.ProfilePicture do
     defaults [:read, :destroy]
 
     create :create do
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:user_id]}
       description "Upload a new profile picture for a user"
       primary? true
       accept [:filename, :content_type, :size_bytes, :storage_path, :thumbnail_path, :user_id]
     end
 
     create :replace do
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:user_id]}
       description "Create a profile picture and retire the user's previous pictures"
       accept [:filename, :content_type, :size_bytes, :storage_path, :thumbnail_path, :user_id]
 
@@ -89,6 +92,7 @@ defmodule Huddlz.Accounts.ProfilePicture do
     end
 
     create :upload do
+      change {Huddlz.Accounts.AccountLifecycleLock, participants: [:actor]}
       description "Upload a profile picture for the current actor from multipart bytes"
       accept []
 

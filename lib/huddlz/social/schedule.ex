@@ -86,9 +86,12 @@ defmodule Huddlz.Social.Schedule do
 
   # The connections a series has already been announced on: a drafted
   # series is published a date at a time, and only the first announces it.
-  defp announced_series(%{huddl_template_id: template_id}, :series) do
+  defp announced_series(%{huddl_template_id: template_id, group_id: group_id}, :series) do
     SocialPost
-    |> Ash.Query.filter(occasion == :series and huddl.huddl_template_id == ^template_id)
+    |> Ash.Query.filter(
+      occasion == :series and huddl.huddl_template_id == ^template_id and
+        huddl.group_id == ^group_id and huddl.in_series
+    )
     |> Ash.Query.select([:social_connection_id])
     |> Ash.read!(authorize?: false)
     |> Enum.map(& &1.social_connection_id)
@@ -149,7 +152,7 @@ defmodule Huddlz.Social.Schedule do
   def plan_connection(%SocialConnection{} = connection) do
     Huddl
     |> Ash.Query.filter(
-      group_id == ^connection.group_id and lifecycle_state == :published and
+      group_id == ^connection.group_id and published and not cancelled and
         is_private == false and starts_at > now()
     )
     |> Ash.Query.load(:group)
@@ -160,7 +163,8 @@ defmodule Huddlz.Social.Schedule do
 
   @doc "Whether a huddl may be posted at all: published, public, in a public group."
   def postable?(%Huddl{
-        lifecycle_state: :published,
+        published_at: %DateTime{},
+        cancelled_at: nil,
         is_private: false,
         group: %{is_public: true}
       }),

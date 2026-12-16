@@ -62,6 +62,12 @@ Feature: Who's going
     When "quinn14@example.com" RSVPs to "Elixir hack night" in another session
     Then the people going are "You, Owner Olive, Sam Rivera, Quinn Park"
 
+  Scenario: Someone else cancelling their RSVP disappears without a reload
+    Given I am signed in as "maya14@example.com"
+    And I visit the huddl "Elixir hack night"
+    When "sam14@example.com" cancels their RSVP to "Elixir hack night"
+    Then the people going are "You, Owner Olive"
+
   Scenario: A long list folds to six names
     Given 10 more people have RSVPd to "Elixir hack night"
     And I am signed in as "maya14@example.com"
@@ -106,6 +112,19 @@ Feature: Who's going
     When "maya14@example.com" reads who is going to "Elixir hack night" through "<api>"
     Then the API names "Sam Rivera" among the people going
     When "quinn14@example.com" reads who is going to "Elixir hack night" through "<api>"
+    Then the API names nobody
+
+    Examples:
+      | api      |
+      | JSON:API |
+      | GraphQL  |
+
+  Scenario Outline: A spot kept from before a privacy edit does not grant access to the attendee list
+    Given "Elixir hack night" becomes members-only
+    And "maya14@example.com" still holds a spot on "Elixir hack night"
+    When "owner14@example.com" reads who is going to "Elixir hack night" through "<api>"
+    Then the API names "Maya Chen" among the people going
+    When "maya14@example.com" reads who is going to "Elixir hack night" through "<api>"
     Then the API names nobody
 
     Examples:

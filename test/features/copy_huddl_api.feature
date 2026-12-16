@@ -16,9 +16,10 @@ Feature: Copy a huddl through the API
       | GraphQL  |
 
   Scenario: What I supply replaces the copied value
-    Given I organize a group with a past huddl "Hands-on with Ash Framework"
-    When I copy it through "JSON:API" on a future date titled "Ash, round two"
+    Given I organize a members-only huddl in a public group
+    When I copy it through "JSON:API" on a future date titled "Ash, round two" and open it to nonmembers
     Then the copy is titled "Ash, round two"
+    And the copy is open to nonmembers
     And the copy has the original's description
 
   Scenario: Only the organizer who copied is going
@@ -82,7 +83,20 @@ Feature: Copy a huddl through the API
   Scenario: Only organizers of the group can copy
     Given a group I belong to as a member has a past huddl "Hands-on with Ash Framework"
     When I copy it through "JSON:API" on a future date
-    Then the copy is forbidden
+    Then the copy is refused as if that huddl did not exist
+    And the refusal reveals nothing from that huddl
+
+  Scenario Outline: A huddl of a group I don't organize cannot be copied
+    Given another group has an upcoming online huddl "Remote pairing hour"
+    And I organize a group of my own
+    When I copy it into my group through "<api>"
+    Then the copy is refused as if that huddl did not exist
+    And the refusal reveals nothing from that huddl
+
+    Examples:
+      | api      |
+      | JSON:API |
+      | GraphQL  |
 
   Scenario: A copy stays in its group
     Given I organize a group with a past huddl "Hands-on with Ash Framework"

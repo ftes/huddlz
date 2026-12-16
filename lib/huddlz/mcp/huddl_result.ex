@@ -33,12 +33,20 @@ defmodule Huddlz.Mcp.HuddlResult do
           description: "Your attendance: none, confirmed, or waitlisted."
         ],
         at_capacity: [type: :boolean, description: "Whether all confirmed places are taken."],
-        lifecycle_state: [type: :string, description: "Publication or cancellation state."],
+        status: [
+          type: :string,
+          description:
+            "Where the huddl stands now: draft, upcoming, in_progress, completed, or cancelled."
+        ],
         url: [type: :string, description: "huddl page URL."]
       ]
     ]
 
-  def load, do: [:group, :attendance_state, :at_capacity, :visible_virtual_link]
+  def load, do: [:group, :attendance_state, :at_capacity, :visible_virtual_link, :status]
+
+  def from_record(%{group: nil} = huddl) do
+    Map.take(huddl, [:id, :title, :starts_at, :ends_at, :time_zone, :status])
+  end
 
   def from_record(huddl) do
     huddl
@@ -53,7 +61,7 @@ defmodule Huddlz.Mcp.HuddlResult do
       :group_id,
       :attendance_state,
       :at_capacity,
-      :lifecycle_state
+      :status
     ])
     |> Map.merge(%{
       huddl_type: huddl.event_type,

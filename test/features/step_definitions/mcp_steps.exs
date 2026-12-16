@@ -40,6 +40,8 @@ defmodule McpSteps do
           %{latitude: 200},
           %{latitude: 30},
           %{user_id: context.mcp_member.id},
+          %{sort: "title"},
+          %{filter: %{title: "Evening yoga"}},
           %{starts_before: "tomorrow"},
           %{starts_at_or_after: "2030-01-02T00:00:00Z", starts_before: "2030-01-01T00:00:00Z"}
         ] do
@@ -379,7 +381,8 @@ defmodule McpSteps do
 
   step "I connect an agent to my account with a key that has expired", context do
     member = context[:mcp_member] || generate(user())
-    agent = HuddlzWeb.McpCase.connect(member, expires_at: DateTime.add(DateTime.utc_now(), -60))
+    record = expired_api_key(member, "Test agent")
+    agent = %{key: record.__metadata__.plaintext_api_key, record: record}
     Map.merge(context, %{mcp_member: member, agent: agent})
   end
 

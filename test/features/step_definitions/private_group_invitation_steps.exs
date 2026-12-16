@@ -15,12 +15,18 @@ defmodule PrivateGroupInvitationSteps do
   end
 
   step "I submit a member invitation for {string}", %{args: [email]} = context do
-    session = context[:session] || context[:conn]
+    submit_invitation(context, email, "Member")
+  end
 
+  step "I submit an organizer invitation for {string}", %{args: [email]} = context do
+    submit_invitation(context, email, "Organizer")
+  end
+
+  defp submit_invitation(context, email, role) do
     session =
-      session
+      (context[:session] || context[:conn])
       |> fill_in("Email", with: email)
-      |> select("Group role", option: "Member")
+      |> select("Group role", option: role)
       |> click_button("Send invitation")
 
     Map.merge(context, %{session: session, conn: session})
@@ -42,12 +48,18 @@ defmodule PrivateGroupInvitationSteps do
        %{args: [email, group_name]} = context do
     Oban.drain_queue(queue: :notifications)
     body = assert_invitation_email_received(email, group_name)
-    {:ok, Map.put(context, :invitation_email_body, body)}
+    path = invitation_path(body)
+    {:ok, Map.merge(context, %{invitation_email_body: body, invitation_path: path})}
   end
 
   step "I follow that invitation email while signed out", context do
+    session = Phoenix.ConnTest.build_conn() |> visit(context.invitation_path)
+    Map.merge(context, %{session: session, conn: session})
+  end
+
+  defp invitation_path(body) do
     [url] =
-      context.invitation_email_body
+      body
       |> Floki.parse_document!()
       |> Floki.find("a")
       |> Enum.filter(fn {_, _, content} ->
@@ -56,9 +68,7 @@ defmodule PrivateGroupInvitationSteps do
       |> Floki.attribute("href")
 
     uri = URI.parse(url)
-    path = uri.path <> if(uri.query, do: "?" <> uri.query, else: "")
-    session = Phoenix.ConnTest.build_conn() |> visit(path)
-    Map.merge(context, %{session: session, conn: session, invitation_path: path})
+    uri.path <> if(uri.query, do: "?" <> uri.query, else: "")
   end
 
   step "that invitation email includes notification preferences and unsubscribe links", context do
@@ -108,6 +118,11 @@ defmodule PrivateGroupInvitationSteps do
       |> check(Huddlz.Legal.acceptance_text())
       |> click_button("Create account")
 
+    Map.merge(context, %{session: session, conn: session, registered_session: session})
+  end
+
+  step "I return to the browser where I registered", context do
+    session = visit(context.registered_session, "/")
     Map.merge(context, %{session: session, conn: session})
   end
 
@@ -180,9 +195,6 @@ defmodule PrivateGroupInvitationSteps do
        }} ->
         assert body =~ "Review invitation"
         body
-
-      {:email, _other} ->
-        assert_invitation_email_received(email, group_name)
     after
       100 -> flunk("No invitation email received for #{email}")
     end

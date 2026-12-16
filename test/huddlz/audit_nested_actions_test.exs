@@ -11,6 +11,7 @@ defmodule Huddlz.AuditNestedActionsTest do
   alias Huddlz.Communities.Huddl
   alias Huddlz.Communities.HuddlAttendee
   alias Huddlz.Communities.HuddlCoverImage
+  alias Huddlz.Storage.HuddlCoverImages
 
   setup do
     owner = generate(user())
@@ -48,6 +49,29 @@ defmodule Huddlz.AuditNestedActionsTest do
 
     assert {row.actor_id, row.impersonator_id, row.impersonation_id, row.automatic?} ==
              {ctx.owner.id, ctx.admin.id, ctx.impersonation_id, true}
+  end
+
+  test "account deletion attributes both the released seat and the automatic promotion", ctx do
+    huddl = generate(huddl(group_id: ctx.group.id, actor: ctx.owner, max_attendees: 2))
+    leaving = generate(user(hashed_password: Bcrypt.hash_pwd_salt("Password123!")))
+    waiting = generate(user())
+    Communities.rsvp_huddl!(huddl, actor: leaving)
+    Communities.join_waitlist_huddl!(huddl, actor: waiting)
+    [seat] = Communities.check_user_rsvp!(huddl.id, actor: leaving)
+    [entry] = Communities.check_user_rsvp!(huddl.id, actor: waiting)
+
+    Accounts.delete_account!(leaving, "Password123!", Keyword.put(ctx.opts, :actor, leaving))
+
+    released = version(HuddlAttendee.Version, seat, :cancel_rsvp)
+    promoted = version(HuddlAttendee.Version, entry, :promote_from_waitlist)
+
+    for row <- [released, promoted] do
+      assert {row.actor_id, row.impersonator_id, row.impersonation_id} ==
+               {leaving.id, ctx.admin.id, ctx.impersonation_id}
+    end
+
+    refute released.automatic?
+    assert promoted.automatic?
   end
 
   test "generic membership removal preserves supplied impersonation metadata", ctx do
@@ -205,9 +229,10 @@ defmodule Huddlz.AuditNestedActionsTest do
     refute row.automatic?
   end
 
-  test "membership removal still denies a person without permission", ctx do
+  test "audit metadata does not permit a regular member to remove another member", ctx do
     member = generate(user())
-    outsider = generate(user())
+    requester = generate(user())
+    Communities.add_member!(ctx.group.id, requester.id, :member, actor: ctx.owner)
     membership = Communities.add_member!(ctx.group.id, member.id, :member, actor: ctx.owner)
 
     result =
@@ -215,7 +240,7 @@ defmodule Huddlz.AuditNestedActionsTest do
       |> Ash.ActionInput.for_action(
         :remove_member_by_ids,
         %{group_id: ctx.group.id, user_id: member.id},
-        Keyword.put(ctx.opts, :actor, outsider)
+        Keyword.put(ctx.opts, :actor, requester)
       )
       |> Ash.run_action()
 
@@ -241,11 +266,14 @@ defmodule Huddlz.AuditNestedActionsTest do
   end
 
   defp image_attrs do
+    path = "/uploads/pending/audit-#{Ash.UUID.generate()}.jpg"
+
     %{
       filename: "audit.jpg",
       content_type: "image/jpeg",
       size_bytes: 1000,
-      storage_path: "/uploads/pending/audit-#{Ash.UUID.generate()}.jpg"
+      storage_path: path,
+      thumbnail_path: HuddlCoverImages.generate_thumbnail_path(path)
     }
   end
 

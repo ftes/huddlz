@@ -66,20 +66,6 @@ defmodule Huddlz.AuditTest do
     assert row.impersonator_id == admin.id
   end
 
-  test "completion is explicitly automatic", %{huddl: huddl} do
-    now = DateTime.utc_now()
-
-    Repo.update_all(from(h in Huddl, where: h.id == ^huddl.id),
-      set: [starts_at: DateTime.add(now, -7200), ends_at: DateTime.add(now, -3600)]
-    )
-
-    huddl = Ash.get!(Huddl, huddl.id, authorize?: false)
-    Communities.complete_huddl!(huddl, authorize?: false)
-    row = Enum.find(versions(huddl), &(&1.version_action_name == :complete))
-    assert row.automatic?
-    assert is_nil(row.actor_id)
-  end
-
   test "confirmed-recipient claims are automatic rather than actions by the recipient", %{
     owner: owner
   } do
@@ -93,7 +79,7 @@ defmodule Huddlz.AuditTest do
                args: %{"user_id" => recipient.id, "email" => email}
              })
 
-    row = invitation_claim(invitation)
+    row = invitation_version(invitation, :deliver_to_account)
     assert row.automatic?
     assert is_nil(row.actor_id)
     assert row.changes["invitee_id"] == recipient.id
@@ -112,15 +98,15 @@ defmodule Huddlz.AuditTest do
       context: %{paper_trail_metadata: %{impersonation_id: id, impersonator_id: admin.id}}
     )
 
-    row = invitation_claim(invitation)
+    row = invitation_version(invitation, :claim)
     assert row.actor_id == recipient.id
     assert row.impersonation_id == id
     assert row.impersonator_id == admin.id
   end
 
-  defp invitation_claim(invitation) do
+  defp invitation_version(invitation, action) do
     GroupInvitation.Version
-    |> Ash.Query.filter(version_source_id == ^invitation.id and version_action_name == :claim)
+    |> Ash.Query.filter(version_source_id == ^invitation.id and version_action_name == ^action)
     |> Ash.read_one!(authorize?: false)
   end
 
@@ -184,7 +170,7 @@ defmodule Huddlz.AuditTest do
   end
 
   test "deleting a huddl retains its versions and deletion", %{owner: owner, group: group} do
-    huddl = generate(huddl(group_id: group.id, actor: owner, lifecycle_state: :draft))
+    huddl = generate(huddl(group_id: group.id, actor: owner, draft: true))
     Ash.destroy!(huddl, actor: owner)
     versions = versions(huddl)
     assert Enum.any?(versions, &(&1.version_action_type == :create))

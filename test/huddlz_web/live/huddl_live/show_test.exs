@@ -75,6 +75,33 @@ defmodule HuddlzWeb.HuddlLive.ShowTest do
       }
     end
 
+    test "an open huddl follows the group's new slug when attendance refreshes", ctx do
+      import Phoenix.LiveViewTest
+
+      for _ <- 1..5 do
+        Communities.rsvp_huddl!(ctx.huddl, actor: generate(user()))
+      end
+
+      path = fn slug -> ~p"/groups/#{slug}/huddlz/#{ctx.huddl.id}" end
+      {:ok, view, _} = live(login(ctx.conn, ctx.member), path.(ctx.group.slug))
+
+      renamed =
+        ctx.group
+        |> Ash.Changeset.for_update(:update_details, %{slug: "renamed-group"}, actor: ctx.owner)
+        |> Ash.update!()
+
+      view |> element("button", "RSVP to this huddl") |> render_click()
+      assert_patch(view, path.(renamed.slug))
+      assert render(view) =~ "Successfully RSVPed"
+      assert has_element?(view, "button", "Cancel RSVP")
+
+      view |> element("button", "Show all 7") |> render_click()
+      assert has_element?(view, "button", "Show fewer")
+
+      send(view.pid, {:huddl_changed, ctx.huddl.id})
+      assert has_element?(view, "button", "Cancel RSVP")
+    end
+
     test "links to the hosting group from the hero and the sidebar", %{
       conn: conn,
       group: group,
@@ -315,6 +342,31 @@ defmodule HuddlzWeb.HuddlLive.ShowTest do
       |> click_button("RSVP to this huddl")
       # After RSVP, virtual link is visible
       |> assert_has("a.virtual-link-text", text: "Join virtually")
+    end
+
+    test "an open page withdraws the virtual link when the huddl ends", %{
+      conn: conn,
+      member: member,
+      group: group,
+      huddl: huddl
+    } do
+      Huddlz.Communities.rsvp_huddl!(huddl, actor: member)
+
+      Ash.Seed.update!(huddl, %{
+        starts_at: DateTime.add(DateTime.utc_now(), -1, :hour),
+        ends_at: DateTime.add(DateTime.utc_now(), 3, :second)
+      })
+
+      session =
+        conn
+        |> login(member)
+        |> visit(~p"/groups/#{group.slug}/huddlz/#{huddl.id}")
+        |> assert_has("a.virtual-link-text", text: "Join virtually")
+
+      # Nothing is written when a huddl ends, so the page has to notice itself.
+      session
+      |> refute_has("a.virtual-link-text", timeout: 8_000)
+      |> assert_has(".facts .value .muted", text: "Link expired")
     end
 
     test "hides the virtual link while waitlisted and reveals it on promotion", %{
@@ -679,10 +731,7 @@ defmodule HuddlzWeb.HuddlLive.ShowTest do
           )
         )
 
-      # RSVP to the past huddl (directly in database since it's past)
-      past_huddl
-      |> Ash.Changeset.for_update(:rsvp, %{}, actor: member)
-      |> Ash.update!()
+      attended!(past_huddl, member)
 
       conn
       |> login(member)
@@ -873,7 +922,6 @@ defmodule HuddlzWeb.HuddlLive.ShowTest do
           is_private: false,
           group_id: group.id,
           creator_id: owner.id,
-          lifecycle_state: :published,
           published_at: DateTime.add(now, -3, :hour),
           published_by_id: owner.id
         })
@@ -924,6 +972,7 @@ defmodule HuddlzWeb.HuddlLive.ShowTest do
       template =
         HuddlTemplate
         |> Ash.Changeset.for_create(:create, %{
+          group_id: group.id,
           frequency: :weekly,
           repeat_until: DateTime.add(DateTime.utc_now(), 30, :day),
           starts_at_local: NaiveDateTime.new!(Date.add(Date.utc_today(), 2), ~T[14:00:00]),
@@ -946,10 +995,10 @@ defmodule HuddlzWeb.HuddlLive.ShowTest do
             virtual_link: "https://example.com/weekly-workshop",
             is_private: false,
             group_id: group.id,
-            huddl_template_id: template.id,
-            lifecycle_state: :draft
+            draft: true
           },
-          actor: owner
+          actor: owner,
+          private_arguments: %{series_template_id: template.id}
         )
         |> Ash.create!()
 
@@ -978,7 +1027,7 @@ defmodule HuddlzWeb.HuddlLive.ShowTest do
           huddl(
             group_id: group.id,
             creator_id: owner.id,
-            lifecycle_state: :draft
+            draft: true
           )
         )
 
@@ -1036,7 +1085,7 @@ defmodule HuddlzWeb.HuddlLive.ShowTest do
       refute_has(session, "a", text: "Edit huddl")
 
       reloaded = Communities.get_huddl!(huddl.id, actor: member)
-      assert reloaded.lifecycle_state == :cancelled
+      assert Huddl.cancelled?(reloaded)
       assert length(Communities.list_huddl_attendees!(huddl.id, actor: owner)) == 2
     end
   end

@@ -37,7 +37,6 @@ defmodule CopyHuddlApiSteps do
           is_private: false,
           starts_at: starts_at,
           ends_at: DateTime.add(starts_at, 120, :minute),
-          lifecycle_state: :completed,
           group_id: group.id,
           creator_id: owner.id
         )
@@ -58,6 +57,17 @@ defmodule CopyHuddlApiSteps do
           event_type: :virtual,
           virtual_link: @virtual_link
         )
+      )
+
+    organizer_context(context, owner, group, source)
+  end
+
+  step "I organize a members-only huddl in a public group", context do
+    {owner, group} = organized_group()
+
+    source =
+      generate(
+        huddl(group_id: group.id, actor: owner, is_private: true, description: @description)
       )
 
     organizer_context(context, owner, group, source)
@@ -88,7 +98,7 @@ defmodule CopyHuddlApiSteps do
     {owner, group} = organized_group()
     source = generate(huddl(title: title, group_id: group.id, actor: owner))
     source = Communities.cancel_huddl!(source, nil, actor: owner)
-    assert source.lifecycle_state == :cancelled
+    assert Huddl.cancelled?(source)
     organizer_context(context, owner, group, source)
   end
 
@@ -103,12 +113,12 @@ defmodule CopyHuddlApiSteps do
           description: @description,
           group_id: group.id,
           actor: owner,
-          lifecycle_state: :draft,
+          draft: true,
           max_attendees: 12
         )
       )
 
-    assert source.lifecycle_state == :draft
+    assert Huddl.draft?(source)
     assert source.is_private
     organizer_context(context, owner, group, source)
   end
@@ -125,14 +135,37 @@ defmodule CopyHuddlApiSteps do
           group_id: group.id,
           group_location_id: address_book_location_id(group.id),
           time_zone: group.time_zone,
-          creator_id: owner.id,
-          lifecycle_state: :completed
+          creator_id: owner.id
         )
       )
 
     context
     |> organizer_context(owner, group, source)
     |> Map.merge(%{member: member, conn: signed_in_conn(context.conn, member)})
+  end
+
+  step "another group has an upcoming online huddl {string}", %{args: [title]} = context do
+    {source_owner, source_group} = organized_group()
+
+    source =
+      generate(
+        huddl(
+          title: title,
+          description: @description,
+          group_id: source_group.id,
+          actor: source_owner,
+          event_type: :virtual,
+          virtual_link: @virtual_link,
+          max_attendees: 30
+        )
+      )
+
+    Map.put(context, :source, source)
+  end
+
+  step "I organize a group of my own", context do
+    {owner, group} = organized_group()
+    Map.merge(context, %{owner: owner, group: group, conn: signed_in_conn(context.conn, owner)})
   end
 
   step "people RSVPd to that huddl, shared a photo and a turnout was recorded", context do
@@ -206,9 +239,13 @@ defmodule CopyHuddlApiSteps do
     copy(context, api, %{"date" => Date.to_iso8601(future_date())})
   end
 
-  step "I copy it through {string} on a future date titled {string}",
+  step "I copy it through {string} on a future date titled {string} and open it to nonmembers",
        %{args: [api, title]} = context do
-    copy(context, api, %{"date" => Date.to_iso8601(future_date()), "title" => title})
+    copy(context, api, %{
+      "date" => Date.to_iso8601(future_date()),
+      "title" => title,
+      "is_private" => false
+    })
   end
 
   step "I copy it through {string} on a future date without its cover",
@@ -273,6 +310,14 @@ defmodule CopyHuddlApiSteps do
     })
   end
 
+  step "I copy it into my group through {string}", %{args: [api]} = context do
+    copy(context, api, %{
+      "date" => Date.to_iso8601(future_date()),
+      "group_id" => context.group.id,
+      "event_type" => "virtual"
+    })
+  end
+
   step "the copy has the original's title, description, format, location, online link, capacity and visibility",
        context do
     %{source: source, copy: copy} = copied(context)
@@ -329,6 +374,11 @@ defmodule CopyHuddlApiSteps do
 
   step "the copy has the original's description", context do
     assert copied(context).copy.description == @description
+    context
+  end
+
+  step "the copy is open to nonmembers", context do
+    assert copied(context).copy.is_private == false
     context
   end
 
@@ -405,7 +455,7 @@ defmodule CopyHuddlApiSteps do
 
   step "the copy is scheduled", context do
     %{copy: copy} = copied(context)
-    assert copy.lifecycle_state == :published
+    assert Huddl.published?(copy)
     assert is_nil(copy.cancelled_at)
     context
   end
@@ -428,13 +478,27 @@ defmodule CopyHuddlApiSteps do
     refute_copied(context)
   end
 
-  step "the copy is forbidden", context do
-    case context.copy_api do
-      "JSON:API" -> assert json_response(context.copy_response, 403)
-      "GraphQL" -> assert refusal_errors(context) != []
+  step "the copy is refused as if that huddl did not exist", context do
+    %{copy_api: api, copy_attributes: attributes} = context
+    errors = refusal_errors(context)
+
+    missing =
+      request_copy(context.conn, api, Map.put(attributes, "copied_from_id", Ash.UUID.generate()))
+
+    assert Enum.any?(errors, &(&1.message =~ "could not be found")), inspect(errors)
+    assert context.copy_response.status == missing.status
+    assert errors == refusal_errors(%{copy_api: api, copy_response: missing})
+    refute_copied(context)
+  end
+
+  step "the refusal reveals nothing from that huddl", context do
+    body = context.copy_response.resp_body
+
+    for value <- [context.source.title, @description, @virtual_link] do
+      refute body =~ value
     end
 
-    refute_copied(context)
+    context
   end
 
   step "the copy's history records that it was copied from the original", context do
@@ -480,9 +544,10 @@ defmodule CopyHuddlApiSteps do
   defp reload(huddl, actor), do: Ash.get!(Huddl, huddl.id, actor: actor, authorize?: false)
 
   defp copy(context, api, attributes) do
-    attributes = Map.put(attributes, "copied_from_id", context.source.id)
-    response = request_copy(context.conn, api, attributes)
-    Map.merge(context, %{copy_response: response, copy_api: api})
+    response =
+      request_copy(context.conn, api, Map.put(attributes, "copied_from_id", context.source.id))
+
+    Map.merge(context, %{copy_response: response, copy_api: api, copy_attributes: attributes})
   end
 
   defp request_copy(conn, "JSON:API", attributes) do

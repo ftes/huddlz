@@ -17,19 +17,31 @@ defmodule Huddlz.Communities.Huddl.Changes.TrackScheduleHistory do
 
   defp track_current_start(cs) do
     case LockedHuddl.fetch(cs.data.id) do
-      {:ok, %{lifecycle_state: :published} = current} -> track_start(cs, current)
-      {:ok, %{lifecycle_state: :draft}} -> cs
-      {:ok, %{}} -> Ash.Changeset.add_error(cs, "This huddl can no longer be rescheduled.")
-      error -> LockedHuddl.add_read_error(cs, error)
+      {:ok, %{cancelled_at: %DateTime{}}} ->
+        Ash.Changeset.add_error(cs, "This huddl can no longer be rescheduled.")
+
+      {:ok, %{published_at: nil}} ->
+        cs
+
+      {:ok, %{} = current} ->
+        track_start(cs, current)
+
+      error ->
+        LockedHuddl.add_read_error(cs, error)
     end
   end
 
   defp track_start(changeset, current) do
     if DateTime.compare(Ash.Changeset.get_attribute(changeset, :starts_at), current.starts_at) !=
          :eq do
+      # A stale copy may already carry these values in its history. Write them
+      # even then, since the history on the locked row may have changed.
       changeset
-      |> Ash.Changeset.force_change_attribute(:previous_starts_at, current.starts_at)
-      |> Ash.Changeset.force_change_attribute(:previous_time_zone, current.time_zone)
+      |> Ash.Changeset.atomic_update(
+        previous_starts_at: current.starts_at,
+        previous_time_zone: current.time_zone
+      )
+      |> Ash.Changeset.put_context(:rescheduled_from, {current.starts_at, current.time_zone})
     else
       changeset
     end

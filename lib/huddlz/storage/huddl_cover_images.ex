@@ -7,7 +7,6 @@ defmodule Huddlz.Storage.HuddlCoverImages do
   in card layouts and hero sections.
   """
 
-  alias Huddlz.ImageProcessing
   alias Huddlz.Storage
   alias Huddlz.Storage.ImageUpload
 
@@ -30,7 +29,7 @@ defmodule Huddlz.Storage.HuddlCoverImages do
       original_filename,
       content_type,
       generate_path(huddl_id, original_filename),
-      &ImageProcessing.create_banner_thumbnail/1
+      :banner
     )
   end
 
@@ -50,7 +49,7 @@ defmodule Huddlz.Storage.HuddlCoverImages do
       original_filename,
       content_type,
       generate_pending_path(original_filename),
-      &ImageProcessing.create_banner_thumbnail/1
+      :banner
     )
   end
 
@@ -60,12 +59,14 @@ defmodule Huddlz.Storage.HuddlCoverImages do
   Returns metadata suitable for creating a `HuddlCoverImage` record. If either copy
   fails, any destination file already written is removed.
   """
-  def duplicate(image, huddl_id) do
-    storage_path = generate_path(huddl_id, image.filename)
-    thumbnail_path = duplicate_thumbnail_path(image, storage_path)
+  def duplicate(%{thumbnail_path: source_thumbnail} = image, destination)
+      when is_binary(source_thumbnail) and source_thumbnail != "" do
+    # The stored extension names the format written, which the filename may not.
+    storage_path = duplicate_path(destination, image.storage_path)
+    thumbnail_path = generate_thumbnail_path(storage_path)
 
     with {:ok, _path} <- Storage.copy(image.storage_path, storage_path, image.content_type),
-         :ok <- duplicate_thumbnail(image.thumbnail_path, thumbnail_path) do
+         {:ok, _path} <- Storage.copy(source_thumbnail, thumbnail_path, "image/jpeg") do
       {:ok,
        %{
          filename: image.filename,
@@ -82,6 +83,8 @@ defmodule Huddlz.Storage.HuddlCoverImages do
     end
   end
 
+  def duplicate(_image, _destination), do: {:error, :missing_thumbnail}
+
   @doc """
   Delete a huddl image by its storage path.
   """
@@ -92,7 +95,7 @@ defmodule Huddlz.Storage.HuddlCoverImages do
   def delete(nil), do: :ok
 
   @doc """
-  Get the public URL for a huddl image path.
+  Get the application URL for a huddl image path.
   """
   def url(nil), do: nil
   def url(path), do: Storage.url(path)
@@ -125,18 +128,14 @@ defmodule Huddlz.Storage.HuddlCoverImages do
     ImageUpload.thumbnail_path(original_path)
   end
 
-  defp duplicate_thumbnail_path(thumbnail_path, storage_path) do
-    if thumbnail_path, do: generate_thumbnail_path(storage_path)
+  # A retry reuses its abandoned copies. Competing jobs stage separate files
+  # so a skipped date can discard its own copies without touching the winner.
+  defp duplicate_path({:series_slot, job_id, starts_at}, filename) do
+    ext = filename |> Path.extname() |> String.downcase()
+    "/uploads/#{@prefix}/series/#{job_id}/#{DateTime.to_unix(starts_at)}#{ext}"
   end
 
-  defp duplicate_thumbnail(nil, nil), do: :ok
-
-  defp duplicate_thumbnail(source_path, destination_path) do
-    case Storage.copy(source_path, destination_path, "image/jpeg") do
-      {:ok, _path} -> :ok
-      {:error, reason} -> {:error, reason}
-    end
-  end
+  defp duplicate_path(huddl_id, filename), do: generate_path(huddl_id, filename)
 
   @doc """
   Returns the list of allowed file extensions.

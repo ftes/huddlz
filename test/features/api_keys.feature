@@ -18,13 +18,27 @@ Feature: API keys
     And I should see "No keys yet"
     When I click "Create key"
     And I fill in "Name" with "Claude Code on my laptop"
-    And I choose "90 days"
     And I click the "Create key" button
     Then I see my new key once
     And my new key works with the API
     When I click "Done"
     Then "Claude Code on my laptop" is listed as expiring in 90 days
     And the page no longer shows my new key
+
+  Scenario Outline: Choosing how long a key works
+    Given I am signed in as "keys637@example.com"
+    When I visit "/profile/api-keys"
+    And I click "Create key"
+    And I fill in "Name" with "Calendar sync"
+    And I choose "<expiry>"
+    And I click the "Create key" button
+    And I click "Done"
+    Then "Calendar sync" is listed as expiring in <days> days
+
+    Examples:
+      | expiry  | days |
+      | 30 days | 30   |
+      | 1 year  | 365  |
 
   Scenario: A key needs a name
     Given I am signed in as "keys637@example.com"
@@ -74,3 +88,28 @@ Feature: API keys
     And I am signed in as "keys637@example.com"
     When I visit "/profile/api-keys"
     Then I should not see "Someone else's script"
+
+  Scenario: A key cannot manage keys
+    Given I am signed in as "keys637@example.com"
+    And I have an API key named "Calendar sync script"
+    And I have an API key named "Old laptop"
+    When software holding "Calendar sync script" asks for a new key
+    Then it is told to sign in to manage API keys
+    When software holding "Calendar sync script" asks for my keys
+    Then it is told to sign in to manage API keys
+    When software holding "Calendar sync script" tries to revoke "Old laptop"
+    Then it is told to sign in to manage API keys
+    And my keys are "Calendar sync script" and "Old laptop"
+    And my key "Old laptop" is used with the API
+
+  Scenario Outline: A key is refused whatever it sends
+    Given I am signed in as "keys637@example.com"
+    And I have an API key named "Calendar sync script"
+    When software holding "Calendar sync script" <request>
+    Then it is told to sign in to manage API keys
+
+    Examples:
+      | request                                 |
+      | asks for a new key with no name         |
+      | asks for a new key that never expires   |
+      | tries to revoke a key that is not there |

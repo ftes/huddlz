@@ -13,6 +13,7 @@ defmodule HuddlzWeb.Router do
   @graphql_max_complexity 100
 
   pipeline :graphql do
+    plug :forget_session_user
     plug :load_from_bearer
     plug :set_actor, :user
     plug HuddlzWeb.ApiAuth, resource: Huddlz.Accounts.User, required?: false
@@ -31,10 +32,17 @@ defmodule HuddlzWeb.Router do
     plug HuddlzWeb.JoinSourceTag
     plug :load_from_session_unless_loaded
     plug HuddlzWeb.BrowserSession
+    plug :set_viewing_actor
     plug HuddlzWeb.AuthReturnSession
     plug HuddlzWeb.RejectSuspended, :browser
     plug HuddlzWeb.MarkActive
     plug :prevent_authenticated_page_caching
+    plug :apply_assigned_robots_header
+  end
+
+  pipeline :picture do
+    plug :picture_identity
+    plug HuddlzWeb.RejectSuspended, :api
   end
 
   pipeline :noindex do
@@ -44,6 +52,7 @@ defmodule HuddlzWeb.Router do
   # MCP takes the same bearer credentials as the JSON API (an API key, or a
   # JWT from the API sign-in), but every call needs a signed-in person.
   pipeline :mcp do
+    plug :forget_session_user
     plug :load_from_bearer
     plug :set_actor, :user
 
@@ -60,6 +69,7 @@ defmodule HuddlzWeb.Router do
 
   pipeline :api do
     plug :accepts, ["json"]
+    plug :forget_session_user
     plug :load_from_bearer
     plug :set_actor, :user
     plug HuddlzWeb.ApiAuth, resource: Huddlz.Accounts.User, required?: false
@@ -100,6 +110,11 @@ defmodule HuddlzWeb.Router do
     get "/og/groups/:slug/card.png", OgImageController, :group
   end
 
+  scope "/uploads", HuddlzWeb do
+    pipe_through :picture
+    get "/:kind/:directory/:filename", PictureController, :show
+  end
+
   scope "/gql" do
     pipe_through [:graphql]
 
@@ -133,6 +148,7 @@ defmodule HuddlzWeb.Router do
     post "/sign_in", AuthController, :sign_in
     get "/me", AuthController, :me
     delete "/sign_out", AuthController, :sign_out
+    delete "/account", AuthController, :delete_account
     post "/password_reset", AuthController, :password_reset
     post "/api_keys", AuthController, :create_api_key
     get "/api_keys", AuthController, :list_api_keys
@@ -156,7 +172,10 @@ defmodule HuddlzWeb.Router do
           do: [HuddlzWeb.Hooks.AllowEctoSandbox],
           else: []
         ),
-      on_mount: {HuddlzWeb.LiveUserAuth, :load_user_details} do
+      on_mount: [
+        {HuddlzWeb.LiveUserAuth, :browser_identity},
+        {HuddlzWeb.LiveUserAuth, :load_user_details}
+      ] do
       # in each liveview, add one of the following at the top of the module:
       #
       # If an authenticated user must be present:
@@ -195,7 +214,7 @@ defmodule HuddlzWeb.Router do
       live "/organize/:group_slug", OrganizeLive, :overview
       live "/organize/:group_slug/huddlz", OrganizeLive, :huddlz
       live "/organize/:group_slug/members", OrganizeLive, :members
-      live "/organize/:group_slug/social", OrganizeLive, :social
+      live "/organize/:group_slug/social", OrganizeLive.Social, :social
       live "/organize/:group_slug/settings", OrganizeLive, :settings
 
       # Group routes
@@ -222,7 +241,8 @@ defmodule HuddlzWeb.Router do
     auth_routes AuthController, Huddlz.Accounts.User, path: "/auth"
 
     sign_out_route AuthController, "/sign-out",
-      on_mount: [{HuddlzWeb.LiveUserAuth, :app}],
+      # One stage for both steps: this macro keeps a single hook per module.
+      on_mount: [{HuddlzWeb.LiveUserAuth, :identified_app}],
       layout: {HuddlzWeb.Layouts, :impersonation_layout}
 
     # An administrator viewing huddlz as someone else, and stopping.
@@ -236,13 +256,19 @@ defmodule HuddlzWeb.Router do
     # The confirmation email's page; registration signs people in before
     # they confirm, so it takes a signed-in visitor too.
     ash_authentication_live_session :confirm_routes,
-      on_mount: [{HuddlzWeb.LiveUserAuth, :live_user_optional}] do
+      on_mount: [
+        {HuddlzWeb.LiveUserAuth, :browser_identity},
+        {HuddlzWeb.LiveUserAuth, :live_user_optional}
+      ] do
       live "/confirm_new_user/:token", AuthLive.ConfirmEmail, :confirm
     end
 
     # Custom authentication pages
     ash_authentication_live_session :custom_auth_routes,
-      on_mount: [{HuddlzWeb.LiveUserAuth, :live_no_user}] do
+      on_mount: [
+        {HuddlzWeb.LiveUserAuth, :browser_identity},
+        {HuddlzWeb.LiveUserAuth, :live_no_user}
+      ] do
       # Custom sign-in page overrides the default
       live "/sign-in", AuthLive.SignIn, :index
       # Custom registration page
@@ -283,10 +309,60 @@ defmodule HuddlzWeb.Router do
   defp put_noindex_header(conn, _opts),
     do: Plug.Conn.put_resp_header(conn, "x-robots-tag", "noindex")
 
+  # Lets LiveViews opt an initial 200 HTTP response out of indexing without
+  # putting a sticky robots meta tag in the shared root layout head.
+  defp apply_assigned_robots_header(conn, _opts) do
+    Plug.Conn.register_before_send(conn, fn conn ->
+      if conn.status == 200 and conn.assigns[:noindex?] == true and
+           Plug.Conn.get_resp_header(conn, "x-robots-tag") == [] do
+        Plug.Conn.put_resp_header(conn, "x-robots-tag", "noindex")
+      else
+        conn
+      end
+    end)
+  end
+
+  # A browser image uses the effective viewing session. When an API client
+  # supplies credentials, only those credentials can authorize its request.
+  defp picture_identity(conn, _opts) do
+    case get_req_header(conn, "authorization") do
+      [] ->
+        conn
+        |> fetch_session()
+        |> load_from_session([])
+        |> HuddlzWeb.BrowserSession.call([])
+        # Picture responses can be shared. Never attach a session cookie.
+        |> configure_session(ignore: true)
+
+      _ ->
+        conn
+        |> forget_session_user([])
+        |> load_from_bearer([])
+        |> set_actor(:user)
+        |> HuddlzWeb.ApiAuth.call(
+          HuddlzWeb.ApiAuth.init(resource: Huddlz.Accounts.User, required?: false)
+        )
+    end
+  end
+
+  # Browser authentication strategies receive the same viewing restriction as
+  # profile actions. An ordinary reauthentication supplies its own identity.
+  defp set_viewing_actor(conn, _opts) do
+    case conn.assigns[:current_user] do
+      %{__metadata__: %{impersonation: %Huddlz.Admin.Impersonation{}}} -> set_actor(conn, :user)
+      _ -> conn
+    end
+  end
+
   defp load_from_session_unless_loaded(%{assigns: %{current_user: _current_user}} = conn, _opts),
     do: conn
 
   defp load_from_session_unless_loaded(conn, _opts), do: load_from_session(conn, [])
+
+  # The JSON API, GraphQL and MCP act for whoever the Authorization header
+  # names. `load_from_bearer` keeps a person an earlier plug assigned when the
+  # request has no bearer, so a browser sign-in must not reach these pipelines.
+  defp forget_session_user(conn, _opts), do: Plug.Conn.assign(conn, :current_user, nil)
 
   defp put_mcp_cache_control(conn, _opts),
     do: Plug.Conn.put_resp_header(conn, "cache-control", "no-store")

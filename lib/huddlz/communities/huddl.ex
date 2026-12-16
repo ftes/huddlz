@@ -3,6 +3,9 @@ defmodule Huddlz.Communities.Huddl do
   A huddl is a gathering within the huddlz platform.
   """
 
+  alias Huddlz.Communities
+  alias Huddlz.Communities.{Group, ReleaseSpots}
+
   require Ash.Query
 
   use Ash.Resource,
@@ -13,6 +16,26 @@ defmodule Huddlz.Communities.Huddl do
     notifiers: [Ash.Notifier.PubSub],
     extensions: [AshOban, AshJsonApi.Resource, AshGraphql.Resource, AshPaperTrail.Resource],
     primary_read_warning?: false
+
+  @doc "Whether the viewer can open the edit form for a huddl with its group loaded."
+  def editable_by?(huddl, actor) do
+    Group.active?(huddl.group) and Communities.can_update_huddl?(actor, huddl)
+  end
+
+  @doc "Whether cancellation would transition this huddl to cancelled."
+  def cancellable?(%{published_at: %DateTime{}, cancelled_at: nil, ends_at: ends_at}),
+    do: DateTime.after?(ends_at, DateTime.utc_now())
+
+  def cancellable?(_huddl), do: false
+
+  @doc "Whether the huddl was ever published. A cancelled huddl still was."
+  def published?(%{published_at: published_at}), do: not is_nil(published_at)
+
+  @doc "Whether the huddl was called off."
+  def cancelled?(%{cancelled_at: cancelled_at}), do: not is_nil(cancelled_at)
+
+  @doc "Whether the huddl is still a draft: saved, never published."
+  def draft?(huddl), do: not published?(huddl)
 
   graphql do
     type :huddl
@@ -59,10 +82,10 @@ defmodule Huddlz.Communities.Huddl do
       :thumbnail_url,
       :max_attendees,
       :attendance_state,
-      :lifecycle_state,
+      :organized_by_me,
       :published_at,
       :cancelled_at,
-      :completed_at,
+      :status,
       :cancellation_reason,
       :inserted_at,
       :image_url,
@@ -97,13 +120,24 @@ defmodule Huddlz.Communities.Huddl do
   field_policies do
     private_fields :include
 
+    # Background jobs act for nobody, so no rule below would let them read a
+    # restricted field, and an audit snapshot cannot be built from a record
+    # with fields missing. They read the whole huddl.
+    field_policy_bypass :* do
+      authorize_if AshOban.Checks.AshObanInteraction
+    end
+
+    field_policy [:description, :physical_location] do
+      authorize_if expr(has_readable_group)
+    end
+
     field_policy :virtual_link do
       authorize_if expr(can_read_virtual_link)
     end
 
     field_policy :cancellation_reason do
       authorize_if expr(
-                     creator_id == ^actor(:id) or group.owner_id == ^actor(:id) or
+                     group.owner_id == ^actor(:id) or
                        exists(group.group_members, user_id == ^actor(:id) and role == :organizer) or
                        exists(attendees, user_id == ^actor(:id))
                    )
@@ -136,26 +170,20 @@ defmodule Huddlz.Communities.Huddl do
     references do
       reference :group, on_delete: :delete
       reference :group_location, on_delete: :nilify
+      reference :huddl_template, on_delete: :nilify
       reference :published_by, on_delete: :nilify
       reference :cancelled_by, on_delete: :nilify
     end
 
     custom_indexes do
-      index [:lifecycle_state, :ends_at],
-        name: "huddlz_lifecycle_state_ends_at_index"
+      index [:ends_at],
+        name: "huddlz_held_ends_at_index",
+        where: "published_at IS NOT NULL AND cancelled_at IS NULL"
 
       index "ST_MakePoint(longitude, latitude)",
         name: "huddlz_location_gist_index",
         using: "GIST",
         where: "latitude IS NOT NULL AND longitude IS NOT NULL"
-    end
-
-    check_constraints do
-      check_constraint :lifecycle_state,
-                       "huddlz_valid_lifecycle_state",
-                       check:
-                         "lifecycle_state IN ('draft', 'published', 'cancelled', 'completed')",
-                       message: "must be draft, published, cancelled, or completed"
     end
   end
 
@@ -179,15 +207,6 @@ defmodule Huddlz.Communities.Huddl do
         scheduler_module_name Huddlz.Notifications.Workers.HuddlReminder1hScheduler
       end
 
-      trigger :complete_huddl do
-        action :complete
-        read_action :due_for_completion
-        scheduler_cron "*/2 * * * *"
-        queue :default
-        worker_module_name Huddlz.Communities.Workers.CompleteHuddl
-        scheduler_module_name Huddlz.Communities.Workers.CompleteHuddlScheduler
-      end
-
       trigger :suggest_joining do
         action :suggest_joining
         read_action :due_for_join_suggestions
@@ -200,7 +219,8 @@ defmodule Huddlz.Communities.Huddl do
   end
 
   paper_trail do
-    ignore_actions [:send_24h_reminder, :send_1h_reminder]
+    # Delivery stamps are bookkeeping, not history.
+    ignore_actions [:send_24h_reminder, :send_1h_reminder, :suggest_joining]
     change_tracking_mode :snapshot
     store_action_name? true
     reference_source? false
@@ -223,9 +243,39 @@ defmodule Huddlz.Communities.Huddl do
       require_atomic? false
     end
 
+    destroy :destroy_for_account_deletion do
+      description "System-only: remove unpublished drafts when a group owner deletes their account, including in already-archived groups."
+      require_atomic? false
+    end
+
     read :read do
       primary? true
       prepare Huddlz.Communities.Huddl.Preparations.FilterByVisibility
+    end
+
+    read :copy_source do
+      description """
+      Fetch a single huddl the actor may copy: a confirmed owner or organizer
+      of its active group. Evaluates role, email confirmation, group status,
+      and field access, and names the current cover, in one database snapshot
+      so none can interleave.
+      """
+
+      get? true
+      argument :id, :uuid, allow_nil?: false
+
+      prepare build(load: [:current_cover_image_id])
+
+      filter expr(
+               id == ^arg(:id) and
+                 is_nil(group.archived_at) and
+                 ((group.owner_id == ^actor(:id) and not is_nil(group.owner.confirmed_at)) or
+                    exists(
+                      group.group_members,
+                      user_id == ^actor(:id) and role == :organizer and
+                        not is_nil(user.confirmed_at)
+                    ))
+             )
     end
 
     create :create do
@@ -251,10 +301,13 @@ defmodule Huddlz.Communities.Huddl do
         :thumbnail_url,
         :max_attendees,
         :group_id,
-        :group_location_id,
-        :huddl_template_id,
-        :lifecycle_state
+        :group_location_id
       ]
+
+      argument :draft, :boolean do
+        default false
+        description "Save the huddl as a draft instead of publishing it."
+      end
 
       # Virtual arguments for form inputs
       argument :date, :date, allow_nil?: true
@@ -271,6 +324,11 @@ defmodule Huddlz.Communities.Huddl do
 
       argument :pending_image_id, :uuid, allow_nil?: true, public?: false
 
+      # Which series a huddl belongs to is never a caller's choice. The series
+      # code names it here for the dates it generates; AddHuddlTemplate starts
+      # a new one.
+      argument :series_template_id, :uuid, allow_nil?: true, public?: false
+
       argument :copied_from_id, :uuid do
         allow_nil? true
 
@@ -283,8 +341,6 @@ defmodule Huddlz.Communities.Huddl do
         description "When copying, whether the copy gets its own copy of the source's cover image."
       end
 
-      validate one_of(:lifecycle_state, [:draft, :published])
-
       validate present(:frequency) do
         where argument_equals(:is_recurring, true)
         message "is required for recurring huddlz"
@@ -295,8 +351,16 @@ defmodule Huddlz.Communities.Huddl do
         message "is required for recurring huddlz"
       end
 
+      validate Huddlz.Communities.Huddl.Validations.SeriesTemplateMatchesGroup
+      change set_attribute(:huddl_template_id, arg(:series_template_id), set_when_nil?: false)
       change Huddlz.Communities.Huddl.Changes.SetCreatorToActor
-      change Huddlz.Communities.Huddl.Changes.AddCreatorAsAttendee
+
+      # Starting a series reserves the creator's spot on the first date.
+      # Later dates inherit authorship. Everyone RSVPs for themselves.
+      change Huddlz.Communities.Huddl.Changes.AddCreatorAsAttendee do
+        where argument_equals(:series_template_id, nil)
+      end
+
       change Huddlz.Communities.Huddl.Changes.DefaultTimeZoneFromGroup
       change Huddlz.Communities.Huddl.Changes.ApplySavedLocation
       change Huddlz.Communities.Huddl.Changes.CalculateDateTimeFromInputs
@@ -344,14 +408,6 @@ defmodule Huddlz.Communities.Huddl do
       change Huddlz.Communities.Huddl.Changes.PlanSocialPosts
     end
 
-    update :complete do
-      description "Persist completion after a published huddl ends."
-      require_atomic? false
-      change Huddlz.Audit.MarkAutomatic
-
-      change {Huddlz.Communities.Huddl.Changes.TransitionLifecycle, to: :completed}
-    end
-
     update :record_turnout do
       change Huddlz.Communities.Changes.RequireActiveGroup
 
@@ -383,6 +439,7 @@ defmodule Huddlz.Communities.Huddl do
 
     update :update do
       change Huddlz.Communities.Changes.RequireActiveGroup
+      change Huddlz.Communities.Huddl.Changes.HoldSeriesInOrder
       primary? true
 
       accept [
@@ -395,9 +452,11 @@ defmodule Huddlz.Communities.Huddl do
         :is_private,
         :thumbnail_url,
         :max_attendees,
-        :group_location_id,
-        :huddl_template_id
+        :group_location_id
       ]
+
+      argument :pending_image_id, :uuid, public?: false
+      change Huddlz.Communities.Changes.ReplaceCover
 
       # Virtual arguments for form inputs
       argument :date, :date, allow_nil?: true
@@ -424,6 +483,16 @@ defmodule Huddlz.Communities.Huddl do
 
       require_atomic? false
 
+      change fn changeset, _context ->
+        if Ash.load!(changeset.data, :in_series, authorize?: false).in_series do
+          changeset
+        else
+          Ash.Changeset.set_argument(changeset, :edit_type, "instance")
+        end
+      end do
+        where argument_equals(:edit_type, "all")
+      end
+
       validate present(:frequency) do
         where argument_equals(:edit_type, "all")
         message "is required when editing the whole series"
@@ -445,6 +514,18 @@ defmodule Huddlz.Communities.Huddl do
 
       change Huddlz.Communities.Huddl.Changes.ForcePrivateForPrivateGroups
       change Huddlz.Communities.Huddl.Changes.ClearUnusedLocationFields
+
+      change after_action(fn changeset, huddl, _context ->
+               ReleaseSpots.release_non_members(
+                 huddl,
+                 Huddlz.Audit.nested_opts(changeset, %{automatic?: true})
+               )
+
+               {:ok, huddl}
+             end) do
+        where [changing(:is_private), attribute_equals(:is_private, true)]
+      end
+
       change Huddlz.Communities.Huddl.Changes.EditRecurringHuddlz
       change Huddlz.Communities.Huddl.Changes.DefaultLocationFromGroup
       change Huddlz.Communities.Huddl.Changes.EnforceCapacityFloor
@@ -473,7 +554,7 @@ defmodule Huddlz.Communities.Huddl do
 
     read :archive_blockers do
       description "Internal lifecycle check for group archival."
-      filter expr(lifecycle_state == :published and ends_at > now())
+      filter expr(live)
     end
 
     read :location_deletion_blockers do
@@ -490,16 +571,14 @@ defmodule Huddlz.Communities.Huddl do
     end
 
     read :upcoming do
-      filter expr(lifecycle_state == :published and ends_at > now())
+      filter expr(live)
       prepare Huddlz.Communities.Huddl.Preparations.FilterByVisibility
+      prepare Huddlz.Communities.Huddl.Preparations.HideBlockedOrganizers
       prepare build(sort: [starts_at: :asc])
     end
 
     read :past do
-      filter expr(
-               lifecycle_state == :completed or
-                 (lifecycle_state == :published and ends_at < now())
-             )
+      filter expr(ended)
 
       prepare Huddlz.Communities.Huddl.Preparations.FilterByVisibility
       prepare build(sort: [starts_at: :desc])
@@ -563,6 +642,7 @@ defmodule Huddlz.Communities.Huddl do
 
       prepare Huddlz.Communities.Huddl.Preparations.FilterByVisibility
       prepare Huddlz.Communities.Huddl.Preparations.ApplySearchFilters
+      prepare Huddlz.Communities.Huddl.Preparations.HideBlockedOrganizers
     end
 
     read :by_group do
@@ -571,7 +651,7 @@ defmodule Huddlz.Communities.Huddl do
       end
 
       filter expr(
-               lifecycle_state == :published and group_id == ^arg(:group_id) and
+               published and not cancelled and group_id == ^arg(:group_id) and
                  starts_at > now()
              )
 
@@ -582,6 +662,7 @@ defmodule Huddlz.Communities.Huddl do
                  default_limit: 10
 
       prepare Huddlz.Communities.Huddl.Preparations.FilterByVisibility
+      prepare Huddlz.Communities.Huddl.Preparations.HideBlockedOrganizers
       prepare build(sort: [starts_at: :asc])
     end
 
@@ -592,9 +673,7 @@ defmodule Huddlz.Communities.Huddl do
 
       filter expr(
                group_id == ^arg(:group_id) and
-                 ((lifecycle_state == :cancelled and not is_nil(group.archived_at)) or
-                    lifecycle_state == :completed or
-                    (lifecycle_state == :published and ends_at < now()))
+                 ((cancelled and not is_nil(group.archived_at)) or ended)
              )
 
       pagination keyset?: true,
@@ -614,13 +693,21 @@ defmodule Huddlz.Communities.Huddl do
       FilterByVisibility preparation: series regeneration must find every
       instance, including future private occurrences. Invoke only with
       `authorize?: false` after authorizing the series edit.
+
+      A series belongs to one group, so the read is held to the group of the
+      huddl being edited and to huddlz that are in that series: whatever id
+      the edited huddl's row names, the read never reaches another group's
+      huddlz, nor a one-off whose row names the same series.
       """
 
       argument :huddl_template_id, :uuid, allow_nil?: false
+      argument :group_id, :uuid, allow_nil?: false
       argument :starting_after, :utc_datetime, allow_nil?: false
 
       filter expr(
                huddl_template_id == ^arg(:huddl_template_id) and
+                 group_id == ^arg(:group_id) and
+                 in_series and
                  starts_at > ^arg(:starting_after)
              )
     end
@@ -686,13 +773,10 @@ defmodule Huddlz.Communities.Huddl do
              )
 
       filter expr(
-               (^arg(:state) in [:live, :published] and lifecycle_state == :published and
-                  ends_at > now()) or
-                 (^arg(:state) == :draft and lifecycle_state == :draft) or
-                 (^arg(:state) == :cancelled and lifecycle_state == :cancelled) or
-                 (^arg(:state) == :past and
-                    (lifecycle_state == :completed or
-                       (lifecycle_state == :published and ends_at < now())))
+               (^arg(:state) in [:live, :published] and live) or
+                 (^arg(:state) == :draft and not published) or
+                 (^arg(:state) == :cancelled and cancelled) or
+                 (^arg(:state) == :past and ended)
              )
     end
 
@@ -728,7 +812,7 @@ defmodule Huddlz.Communities.Huddl do
         |> Ash.Query.for_read(:huddlz_for_organizer, %{state: :past}, actor: context.actor)
         |> Ash.Query.filter(
           group_id == ^input.arguments.group_id and is_nil(group.archived_at) and
-            ends_at > ^cutoff and is_nil(turnout_recorded_at) and is_nil(turnout_skipped_at)
+            ends_at > ^cutoff and turnout_pending
         )
         |> Ash.Query.sort(ends_at: :desc)
         |> Ash.Query.limit(1)
@@ -771,7 +855,7 @@ defmodule Huddlz.Communities.Huddl do
       pagination keyset?: true, required?: false, default_limit: 100
 
       filter expr(
-               lifecycle_state == :published and starts_at > now() and
+               published and not cancelled and starts_at > now() and
                  starts_at < from_now(24, :hour) and
                  is_nil(reminder_24h_sent_at)
              )
@@ -783,32 +867,30 @@ defmodule Huddlz.Communities.Huddl do
       pagination keyset?: true, required?: false, default_limit: 100
 
       filter expr(
-               lifecycle_state == :published and starts_at > now() and
+               published and not cancelled and starts_at > now() and
                  starts_at < from_now(1, :hour) and
                  is_nil(reminder_1h_sent_at)
              )
     end
 
-    read :due_for_completion do
-      description "Published huddlz whose scheduled end time has passed."
+    read :due_for_join_suggestions do
+      description "Huddlz whose join suggestions are timely and have not been sent."
 
       pagination keyset?: true, required?: false, default_limit: 100
-      filter expr(lifecycle_state == :published and ends_at <= now())
+
+      filter expr(join_suggestion_timely and is_nil(join_suggestions_sent_at))
     end
 
-    read :due_for_join_suggestions do
-      description "Huddlz that completed at least a day ago and have not had their join suggestions sent."
+    read :timely_for_join_suggestion do
+      description "Internal check at delivery: the huddl a queued join suggestion is about, while the suggestion is still timely."
 
-      pagination keyset?: true, required?: false, default_limit: 100
-
-      filter expr(
-               lifecycle_state == :completed and completed_at <= ago(1, :day) and
-                 is_nil(join_suggestions_sent_at)
-             )
+      get? true
+      argument :id, :uuid, allow_nil?: false
+      filter expr(id == ^arg(:id) and join_suggestion_timely)
     end
 
     update :suggest_joining do
-      description "Mark and fan out the join suggestion to this completed huddl's drop-ins. Invoked by the AshOban scheduler."
+      description "Mark and fan out the join suggestion to this ended huddl's drop-ins. Invoked by the AshOban scheduler."
       require_atomic? false
 
       change Huddlz.Communities.Huddl.Changes.SuggestJoining
@@ -847,7 +929,8 @@ defmodule Huddlz.Communities.Huddl do
              :location_deletion_blockers,
              :get_for_recurrence,
              :get_for_mutation,
-             :get_for_lifecycle_transition
+             :get_for_lifecycle_transition,
+             :timely_for_join_suggestion
            ]) do
       forbid_if always()
     end
@@ -858,6 +941,11 @@ defmodule Huddlz.Communities.Huddl do
       authorize_if Huddlz.Communities.Huddl.Checks.GroupOwnerOrOrganizer
     end
 
+    policy action(:copy_source) do
+      description "Only a signed-in actor may read a huddl as a copy source"
+      authorize_if actor_present()
+    end
+
     # Read policies - visibility filtering is handled by the FilterByVisibility preparation
     # on each read action, which adds database-level filters. We authorize all reads here
     # and rely on the preparation to restrict results.
@@ -866,16 +954,23 @@ defmodule Huddlz.Communities.Huddl do
       authorize_if always()
     end
 
-    # Background lifecycle and reminder actions run through AshOban with no actor.
-    policy action([:complete, :send_24h_reminder, :send_1h_reminder, :suggest_joining]) do
-      description "Scheduled huddl maintenance runs from background workers"
-      authorize_if always()
+    # Background reminder and suggestion actions run through AshOban with no actor.
+    policy action([
+             :due_for_24h_reminder,
+             :due_for_1h_reminder,
+             :due_for_join_suggestions,
+             :send_24h_reminder,
+             :send_1h_reminder,
+             :suggest_joining
+           ]) do
+      description "Scheduled huddl maintenance runs from background workers only"
+      authorize_if AshOban.Checks.AshObanInteraction
     end
 
     # RSVP, cancellation, and waitlist all share the same visibility rule
     policy action([:rsvp, :cancel_rsvp, :join_waitlist]) do
-      description "Users can manage their attendance on huddlz they have access to"
-      forbid_unless expr(lifecycle_state == :published)
+      description "Users can manage their attendance on huddlz they have access to, until the huddl ends"
+      forbid_unless expr(live)
       authorize_if expr(is_private == false and group.is_public == true)
       authorize_if expr(exists(group.members, id == ^actor(:id)))
     end
@@ -883,10 +978,7 @@ defmodule Huddlz.Communities.Huddl do
     policy action(:update) do
       description "Only group owners and organizers can update active huddlz"
 
-      forbid_unless expr(
-                      lifecycle_state == :draft or
-                        (lifecycle_state == :published and ends_at > now())
-                    )
+      forbid_unless expr(not published or live)
 
       authorize_if expr(group.owner_id == ^actor(:id))
 
@@ -898,10 +990,7 @@ defmodule Huddlz.Communities.Huddl do
     policy action([:record_turnout, :skip_turnout]) do
       description "Group owners and organizers record turnout once a huddl has ended"
 
-      forbid_unless expr(
-                      lifecycle_state == :completed or
-                        (lifecycle_state == :published and ends_at < now())
-                    )
+      forbid_unless expr(ended)
 
       authorize_if expr(group.owner_id == ^actor(:id))
 
@@ -919,9 +1008,13 @@ defmodule Huddlz.Communities.Huddl do
                    )
     end
 
+    policy action(:destroy_for_account_deletion) do
+      forbid_if always()
+    end
+
     policy action(:destroy) do
       description "Only group owners and organizers can delete an unpublished draft"
-      forbid_unless expr(lifecycle_state == :draft)
+      forbid_unless expr(not published)
       authorize_if expr(group.owner_id == ^actor(:id))
 
       authorize_if expr(
@@ -938,13 +1031,13 @@ defmodule Huddlz.Communities.Huddl do
     # Subscribers reload with their own actor; never broadcast private access details.
     transform fn notification -> {:huddl_changed, notification.data.id} end
 
+    # A spot given up or released publishes from `HuddlAttendee`, whichever
+    # action removed it.
     publish :rsvp, [:id]
     publish :join_waitlist, [:id]
-    publish :cancel_rsvp, [:id]
     publish :update, [:id]
     publish :publish, [:id]
     publish :cancel, [:id]
-    publish :complete, [:id]
   end
 
   validations do
@@ -993,6 +1086,8 @@ defmodule Huddlz.Communities.Huddl do
     end
 
     attribute :description, :string do
+      filterable? false
+      sortable? false
       allow_nil? true
       public? true
       constraints max_length: 5000
@@ -1032,6 +1127,8 @@ defmodule Huddlz.Communities.Huddl do
     end
 
     attribute :physical_location, :string do
+      filterable? false
+      sortable? false
       allow_nil? true
       public? true
       constraints max_length: 606
@@ -1046,6 +1143,8 @@ defmodule Huddlz.Communities.Huddl do
     attribute :virtual_link, :string do
       allow_nil? true
       sensitive? true
+      sortable? false
+      filterable? false
       constraints max_length: 2048
     end
 
@@ -1065,32 +1164,25 @@ defmodule Huddlz.Communities.Huddl do
       public? true
     end
 
-    attribute :lifecycle_state, :atom do
-      allow_nil? false
-      public? true
-      default :published
-      constraints one_of: [:draft, :published, :cancelled, :completed]
-      description "Explicit organizer-controlled lifecycle state."
-    end
-
     attribute :published_at, :utc_datetime_usec do
       allow_nil? true
       public? true
+
+      description "When an organizer published the huddl. A draft has none."
     end
 
     attribute :cancelled_at, :utc_datetime_usec do
       allow_nil? true
       public? true
-    end
 
-    attribute :completed_at, :utc_datetime_usec do
-      allow_nil? true
-      public? true
+      description "When an organizer called the huddl off. Its publication stays on record."
     end
 
     attribute :cancellation_reason, :string do
       allow_nil? true
       public? true
+      sortable? false
+      filterable? false
       constraints max_length: 1000
     end
 
@@ -1109,6 +1201,8 @@ defmodule Huddlz.Communities.Huddl do
     attribute :turnout_in_room, :integer do
       allow_nil? true
       public? true
+      sortable? false
+      filterable? false
       constraints min: 0
       description "Organizer's count of people in the room. See ADR 0003."
     end
@@ -1116,6 +1210,8 @@ defmodule Huddlz.Communities.Huddl do
     attribute :turnout_on_call, :integer do
       allow_nil? true
       public? true
+      sortable? false
+      filterable? false
       constraints min: 0
       description "Organizer's count of people on the call. See ADR 0003."
     end
@@ -1123,12 +1219,16 @@ defmodule Huddlz.Communities.Huddl do
     attribute :turnout_recorded_at, :utc_datetime_usec do
       allow_nil? true
       public? true
+      sortable? false
+      filterable? false
       description "When turnout was last recorded; nil until an organizer records it."
     end
 
     attribute :turnout_skipped_at, :utc_datetime_usec do
       allow_nil? true
       public? true
+      sortable? false
+      filterable? false
       description "When an organizer dismissed the turnout prompt without recording."
     end
 
@@ -1136,7 +1236,7 @@ defmodule Huddlz.Communities.Huddl do
       allow_nil? true
       public? false
 
-      description "Stamped when the join suggestion has gone out to this completed huddl's drop-ins. Huddlz completed before the suggestion existed were stamped by its migration."
+      description "Stamped when the join suggestion has gone out to this ended huddl's drop-ins. Huddlz that ended before the suggestion worked were stamped by migrations, so nobody is emailed about them."
     end
 
     attribute :reminder_24h_sent_at, :utc_datetime_usec do
@@ -1194,10 +1294,15 @@ defmodule Huddlz.Communities.Huddl do
       primary_key? false
     end
 
+    # A huddl's series is a series of its own group. Every action that links
+    # the two keeps them in one group, and nothing in the database does, so
+    # the series is also read by its home group: a row naming a series of any
+    # other group has none.
     belongs_to :huddl_template, Huddlz.Communities.HuddlTemplate do
       attribute_type :uuid
       allow_nil? true
       primary_key? false
+      filter expr(group_id == parent(group_id))
     end
 
     has_many :attendees, Huddlz.Communities.HuddlAttendee do
@@ -1207,9 +1312,23 @@ defmodule Huddlz.Communities.Huddl do
     has_many :huddl_cover_images, Huddlz.Communities.HuddlCoverImage do
       destination_attribute :huddl_id
     end
+
+    has_many :organizer_blocks, Huddlz.Accounts.UserBlock do
+      description "Blocks people have placed on this huddl's organizer"
+      source_attribute :creator_id
+      destination_attribute :blocked_user_id
+    end
   end
 
   calculations do
+    calculate :in_series, :boolean do
+      description "Whether the huddl is part of a recurring series of its own group."
+
+      # Asked of the series, never of the id on the huddl's row: a row can
+      # name a series its group does not have, and that huddl is a one-off.
+      calculation expr(exists(huddl_template, true))
+    end
+
     calculate :attendance_state, :string do
       public? true
       description "The current caller's attendance: none, waitlisted, or confirmed"
@@ -1228,14 +1347,78 @@ defmodule Huddlz.Communities.Huddl do
                   )
     end
 
+    calculate :organized_by_me, :boolean do
+      public? true
+      description "Whether the current caller organized this huddl"
+      calculation expr(not is_nil(^actor(:id)) and creator_id == ^actor(:id))
+    end
+
+    calculate :viewer_organizes_group, :boolean do
+      description "Whether the viewer owns or organizes the hosting group"
+
+      calculation expr(
+                    not is_nil(^actor(:id)) and
+                      (group.owner_id == ^actor(:id) or
+                         exists(
+                           group.group_members,
+                           user_id == ^actor(:id) and role == :organizer
+                         ))
+                  )
+    end
+
+    calculate :gallery_visible, :boolean do
+      description "Whether the viewer can open the completed huddl's gallery"
+
+      calculation expr(
+                    ended and
+                      (viewer_organizes_group or
+                         exists(attendees, user_id == ^actor(:id) and is_nil(waitlisted_at)))
+                  )
+    end
+
+    calculate :published, :boolean do
+      description "The huddl was published at some point. A cancelled huddl still was; a draft never has been."
+
+      calculation expr(not is_nil(published_at))
+    end
+
+    calculate :cancelled, :boolean do
+      calculation expr(not is_nil(cancelled_at))
+    end
+
+    calculate :live, :boolean do
+      description "Published, not cancelled, and its end time has not passed."
+
+      calculation expr(published and not cancelled and ends_at > now())
+    end
+
+    calculate :ended, :boolean do
+      description "Published, not cancelled, and its end time has passed. Nothing is stored when that happens."
+
+      calculation expr(published and not cancelled and ends_at <= now())
+    end
+
+    calculate :join_suggestion_timely, :boolean do
+      description "A join suggestion goes out a day after a huddl ends. Past a week it is stale: whatever held it up, nobody is told about a huddl that old."
+
+      calculation expr(
+                    published and not cancelled and ends_at <= ago(1, :day) and
+                      ends_at > ago(7, :day)
+                  )
+    end
+
     calculate :status, :atom do
+      public? true
+      constraints one_of: [:draft, :upcoming, :in_progress, :completed, :cancelled]
+
+      description "Where the huddl stands right now: draft, upcoming, in_progress, completed (its end time has passed) or cancelled."
+
       calculation expr(
                     cond do
-                      lifecycle_state == :draft -> :draft
-                      lifecycle_state == :cancelled -> :cancelled
-                      lifecycle_state == :completed -> :completed
+                      cancelled -> :cancelled
+                      not published -> :draft
+                      ended -> :completed
                       starts_at > now() -> :upcoming
-                      ends_at < now() -> :completed
                       true -> :in_progress
                     end
                   )
@@ -1247,21 +1430,25 @@ defmodule Huddlz.Communities.Huddl do
       calculation expr(
                     group.owner_id == ^actor(:id) or
                       exists(group.group_members, user_id == ^actor(:id) and role == :organizer) or
-                      (lifecycle_state == :published and
+                      (live and
                          exists(attendees, user_id == ^actor(:id) and is_nil(waitlisted_at)))
                   )
     end
 
     calculate :visible_virtual_link, :string do
       description """
-      Returns the virtual link for published huddlz only to group organizers or
-      actors with a confirmed RSVP. Waitlisted attendance rows do not grant access.
+      Returns the virtual link for published huddlz that have not ended, only to
+      group organizers or actors with a confirmed RSVP. Waitlisted attendance rows
+      do not grant access.
       """
 
       public? true
+      sortable? false
+      filterable? false
 
       calculation expr(
-                    if lifecycle_state == :published and can_read_virtual_link do
+                    if live and
+                         can_read_virtual_link do
                       virtual_link
                     else
                       nil
@@ -1269,11 +1456,17 @@ defmodule Huddlz.Communities.Huddl do
                   )
     end
 
+    calculate :searchable_description, :string do
+      calculation expr(if has_readable_group, do: description)
+    end
+
     calculate :is_publicly_visible, :boolean do
-      description "Whether the huddl is visible to everyone (public huddl in public group)"
+      description "Whether anyone can open this huddl's detail page"
 
       calculation expr(
-                    is_private == false and group.is_public == true and is_nil(group.archived_at)
+                    published and
+                      is_private == false and group.is_public == true and
+                      is_nil(group.archived_at)
                   )
     end
 
@@ -1282,14 +1475,25 @@ defmodule Huddlz.Communities.Huddl do
       calculation expr(not is_nil(max_attendees) and rsvp_count >= max_attendees)
     end
 
+    calculate :turnout_pending, :boolean do
+      description "Whether the organizer should still be prompted to record turnout"
+      public? false
+      sortable? false
+      calculation expr(is_nil(turnout_recorded_at) and is_nil(turnout_skipped_at))
+    end
+
     calculate :turnout_total, :integer do
       public? true
+      sortable? false
+      filterable? false
       description "People in the room plus people on the call; nil until turnout is recorded"
       calculation {Huddlz.Communities.Huddl.Calculations.Turnout, field: :total}
     end
 
     calculate :show_rate, :integer do
       public? true
+      sortable? false
+      filterable? false
 
       description "Turnout as a whole-number percentage of RSVPs (waitlist excluded); can exceed 100"
 
@@ -1303,6 +1507,8 @@ defmodule Huddlz.Communities.Huddl do
 
     calculate :image_url, :string do
       public? true
+      sortable? false
+      filterable? false
 
       description "Absolute artwork URL using the huddl image, then group image; null without artwork"
 
@@ -1311,11 +1517,19 @@ defmodule Huddlz.Communities.Huddl do
   end
 
   aggregates do
+    exists :has_readable_group, :group do
+      description "Whether the viewer can open this huddl's hosting group"
+      read_action :read_with_archived
+    end
+
+    # Capacity counts every spot, including spots whose holder the viewer cannot see.
     count :rsvp_count, :attendees do
+      authorize? false
       filter expr(is_nil(waitlisted_at))
     end
 
     count :waitlist_count, :attendees do
+      authorize? false
       filter expr(not is_nil(waitlisted_at))
     end
 
@@ -1323,6 +1537,24 @@ defmodule Huddlz.Communities.Huddl do
       description "Returns the thumbnail path of the huddl's current image"
       sort inserted_at: :desc
       filter expr(is_nil(deleted_at))
+    end
+
+    # The authorized parent read identifies the current cover for display or copying.
+    first :current_cover_image_id, :huddl_cover_images, :id do
+      description "The huddl's current cover image"
+      authorize? false
+      sort inserted_at: :desc
+      filter expr(is_nil(deleted_at))
+    end
+
+    # The address book is readable only by the people who run the group. A
+    # huddl still names its own place to everyone who can see the huddl.
+    # Only a location of the huddl's own group is ever named, whatever id an
+    # older row may carry.
+    first :location_name, :group_location, :name do
+      description "The name of the address book location this huddl meets at"
+      authorize? false
+      filter expr(group_id == parent(group_id))
     end
   end
 end

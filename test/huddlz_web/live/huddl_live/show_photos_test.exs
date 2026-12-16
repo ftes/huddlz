@@ -54,7 +54,7 @@ defmodule HuddlzWeb.HuddlLive.ShowPhotosTest do
     } do
       attendee = generate(user(role: :user))
       huddl = generate(past_huddl(group_id: group.id, creator_id: owner.id))
-      Communities.rsvp_huddl!(huddl, actor: attendee)
+      attended!(huddl, attendee)
 
       {:ok, view, _html} =
         conn
@@ -171,7 +171,7 @@ defmodule HuddlzWeb.HuddlLive.ShowPhotosTest do
     } do
       attendee = generate(user(role: :user))
       huddl = generate(past_huddl(group_id: group.id, creator_id: owner.id))
-      Communities.rsvp_huddl!(huddl, actor: attendee)
+      attended!(huddl, attendee)
 
       {:ok, view, _html} =
         conn
@@ -194,8 +194,44 @@ defmodule HuddlzWeb.HuddlLive.ShowPhotosTest do
       |> element("#huddl-photo-upload-form")
       |> render_submit()
 
+      assert has_element?(view, ".photo-count", "2")
       assert {:ok, photos} = Communities.list_huddl_photos(huddl.id, actor: attendee)
       assert length(photos) == 2
+    end
+
+    for {picture, reason} <- [
+          {"test/fixtures/cut_short.jpg", "Choose a JPG, PNG, or WebP image."},
+          {"test/fixtures/too_many_pixels.png",
+           "That picture is too big. Choose one with 50 megapixels or fewer in total."},
+          {"test/fixtures/too_many_frames.webp",
+           "That animation is too long. Choose one with 300 frames or fewer."}
+        ] do
+      test "names #{picture} with the reason it cannot be kept", %{
+        conn: conn,
+        owner: owner,
+        group: group
+      } do
+        huddl = generate(past_huddl(group_id: group.id, creator_id: owner.id))
+
+        {:ok, view, _html} =
+          conn
+          |> login(owner)
+          |> live(~p"/groups/#{group.slug}/huddlz/#{huddl.id}")
+
+        name = Path.basename(unquote(picture))
+
+        file_input(view, "#huddl-photo-upload-form", :huddl_photos, [
+          %{name: name, content: File.read!(unquote(picture)), type: MIME.from_path(name)}
+        ])
+        |> render_upload(name)
+
+        view
+        |> element("#huddl-photo-upload-form")
+        |> render_submit()
+
+        assert has_element?(view, ".upload-error", "#{name}: #{unquote(reason)}")
+        assert Communities.list_huddl_photos!(huddl.id, actor: owner) == []
+      end
     end
 
     test "rejects a file that is too large", %{conn: conn, owner: owner, group: group} do
@@ -237,7 +273,7 @@ defmodule HuddlzWeb.HuddlLive.ShowPhotosTest do
          %{conn: conn, owner: owner, group: group} do
       attendee = generate(user(role: :user))
       huddl = generate(past_huddl(group_id: group.id, creator_id: owner.id))
-      Communities.rsvp_huddl!(huddl, actor: attendee)
+      attended!(huddl, attendee)
 
       {:ok, view, _html} =
         conn
@@ -335,7 +371,7 @@ defmodule HuddlzWeb.HuddlLive.ShowPhotosTest do
       photo: photo
     } do
       other_attendee = generate(user(role: :user))
-      Communities.rsvp_huddl!(huddl, actor: other_attendee)
+      attended!(huddl, other_attendee)
 
       {:ok, view, _html} =
         conn

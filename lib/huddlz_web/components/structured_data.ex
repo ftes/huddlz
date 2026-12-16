@@ -73,11 +73,11 @@ defmodule HuddlzWeb.StructuredData do
     |> Map.reject(fn {_key, value} -> is_nil(value) end)
   end
 
-  defp event_status(%{lifecycle_state: :cancelled}), do: "https://schema.org/EventCancelled"
+  defp event_status(%{cancelled_at: %DateTime{}}), do: "https://schema.org/EventCancelled"
   defp event_status(%{previous_starts_at: %DateTime{}}), do: "https://schema.org/EventRescheduled"
   defp event_status(_huddl), do: "https://schema.org/EventScheduled"
 
-  defp previous_start_date(%{lifecycle_state: :cancelled}), do: nil
+  defp previous_start_date(%{cancelled_at: %DateTime{}}), do: nil
   defp previous_start_date(%{previous_starts_at: nil}), do: nil
 
   defp previous_start_date(huddl),
@@ -104,7 +104,7 @@ defmodule HuddlzWeb.StructuredData do
   defp physical_location(huddl) do
     %{
       "@type" => "Place",
-      "name" => huddl.group_location && huddl.group_location.name,
+      "name" => huddl.location_name,
       "address" => %{"@type" => "PostalAddress", "name" => huddl.physical_location}
     }
     |> Map.reject(fn {_key, value} -> is_nil(value) end)

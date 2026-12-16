@@ -27,16 +27,33 @@ config :huddlz, :rate_limit_enabled, false
 config :huddlz, :auth_rate_limits,
   sign_in: [limit: 5, per: :timer.minutes(1)],
   register: [limit: 5, per: :timer.minutes(1)],
-  password_reset: [limit: 5, per: :timer.hours(1)]
+  password_reset: [limit: 5, per: :timer.hours(1)],
+  delete_account: [limit: 5, per: :timer.minutes(5)]
 
 # Configure PhoenixTest
 config :phoenix_test, :endpoint, HuddlzWeb.Endpoint
+
+# Browser scenarios (mix test.browser). The endpoint's sandbox plug and
+# AllowEctoSandbox read the sandbox metadata from the user agent.
+config :fluffy, endpoint: HuddlzWeb.Endpoint, ecto_repos: [Huddlz.Repo]
+config :fluffy, Fluffy.Sandbox, header: "user-agent"
+
+# Two seconds, as the suite had on phoenix_test_playwright: a missing control
+# fails fast, and expect re-checks every 100 ms (above 2.5 s every 500 ms).
+config :playwright, :test,
+  action_timeout: 2_000,
+  navigation_timeout: 2_000,
+  expect: [timeout: 2_000],
+  timezone_id: "America/New_York",
+  screenshot: :only_on_failure,
+  trace: :retain_on_failure,
+  output_dir: "_build/browser/test-results"
 
 # Disable swoosh api client in test
 config :swoosh, :api_client, false
 
 # Adapters (compile-time)
-config :huddlz, :storage, adapter: Huddlz.MockStorage
+config :huddlz, :storage, adapter: Huddlz.Test.Storage
 config :huddlz, :geocoding, adapter: Huddlz.MockGeocoding
 config :huddlz, :places, adapter: Huddlz.MockPlaces
 config :huddlz, geocoding_req_plug: {Req.Test, Huddlz.Geocoding.Google}
@@ -51,7 +68,10 @@ config :huddlz, :social,
 # MockGeocoding/MockPlaces adapters mean live code never sends it, but the
 # *_req_plug-backed adapter tests need a non-nil value.
 config :huddlz, :google_maps, api_key: "test-google-maps-key", embed_key: "test-embed-key"
-config :huddlz, Huddlz.Repo, pool: Ecto.Adapters.SQL.Sandbox
+
+# Two open LiveViews in one test share a sandbox connection. Give both time
+# to refresh after a broadcast when several test cases are running.
+config :huddlz, Huddlz.Repo, pool: Ecto.Adapters.SQL.Sandbox, queue_target: 500
 config :huddlz, :sql_sandbox?, true
 
 # CORS — allow all origins so tests don't have to configure them

@@ -5,7 +5,9 @@ defmodule Huddlz.Accounts.User do
 
   require Logger
 
+  alias Huddlz.Accounts.Checks.ImpersonatedActor
   alias Huddlz.Accounts.DisplayName
+  alias Huddlz.Accounts.User.Changes.LimitResends
   alias Huddlz.RateLimit.Keys
 
   @email_pattern ~r/^[^\s]+@[^\s]+$/
@@ -14,7 +16,7 @@ defmodule Huddlz.Accounts.User do
     otp_app: :huddlz,
     domain: Huddlz.Accounts,
     authorizers: [Ash.Policy.Authorizer],
-    notifiers: [Huddlz.Accounts.SuspensionEvents],
+    notifiers: [Huddlz.Accounts.SuspensionEvents, Huddlz.Accounts.AccessEvents],
     extensions: [AshPaperTrail.Resource, AshAuthentication, AshGraphql.Resource, AshRateLimiter],
     data_layer: AshPostgres.DataLayer
 
@@ -54,6 +56,12 @@ defmodule Huddlz.Accounts.User do
                                limit: 3,
                                per: :timer.hours(1)
                              )
+  @delete_account_rate_limit Application.compile_env(
+                               :huddlz,
+                               [:auth_rate_limits, :delete_account],
+                               limit: 5,
+                               per: :timer.minutes(5)
+                             )
 
   paper_trail do
     change_tracking_mode :snapshot
@@ -70,6 +78,7 @@ defmodule Huddlz.Accounts.User do
       :confirmed_at,
       :pending_email_change,
       :email_change_resends,
+      :confirmation_resends,
       :home_location,
       :home_latitude,
       :home_longitude,
@@ -137,6 +146,7 @@ defmodule Huddlz.Accounts.User do
   postgres do
     table "users"
     repo Huddlz.Repo
+    identity_wheres_to_sql unique_email: "email IS NOT NULL"
 
     custom_indexes do
       index "email gin_trgm_ops", name: "users_email_gin_index", using: "GIN"
@@ -162,6 +172,12 @@ defmodule Huddlz.Accounts.User do
       limit: @password_reset_rate_limit[:limit],
       per: @password_reset_rate_limit[:per],
       key: &Keys.password_reset/2,
+      on: :before_transaction
+
+    action :delete_account,
+      limit: @delete_account_rate_limit[:limit],
+      per: @delete_account_rate_limit[:per],
+      key: &Keys.delete_account/2,
       on: :before_transaction
   end
 
@@ -210,8 +226,21 @@ defmodule Huddlz.Accounts.User do
         message "this address is already confirmed"
       end
 
-      change Huddlz.Accounts.User.Changes.LimitResends
+      change LimitResends
       change Huddlz.Accounts.User.Changes.ResendConfirmation
+    end
+
+    update :record_confirmation_resend do
+      accept []
+      require_atomic? false
+      change get_and_lock(:for_update)
+
+      change fn changeset, _context ->
+        Ash.Changeset.before_action(
+          changeset,
+          &LimitResends.record/1
+        )
+      end
     end
 
     read :read_for_others do
@@ -395,6 +424,7 @@ defmodule Huddlz.Accounts.User do
 
       change set_attribute(:suspension_reason, arg(:reason))
       change set_attribute(:suspended_at, &DateTime.utc_now/0)
+      change {Huddlz.Accounts.AccountLifecycleLock, exclusive?: true, participants: [:actor]}
       change relate_actor(:suspended_by)
       change Huddlz.Accounts.User.Changes.Suspend
     end
@@ -416,6 +446,37 @@ defmodule Huddlz.Accounts.User do
       change set_attribute(:suspension_reason, nil)
       change set_attribute(:suspended_at, nil)
       change set_attribute(:suspended_by_id, nil)
+    end
+
+    update :delete_account do
+      description """
+      Delete the actor's own account after they confirm their password. The
+      row is anonymized rather than removed, so shared history keeps its
+      author; see `Huddlz.Accounts.User.Changes.DeleteAccount`.
+      """
+
+      require_atomic? false
+      accept []
+      argument :current_password, :string, sensitive?: true, allow_nil?: false
+
+      validate present(:current_password), message: "Enter your password to delete your account."
+
+      validate absent(:deleted_at) do
+        message "is already deleted"
+      end
+
+      # The lifecycle lock orders group ties, attendance and suspension.
+      # The partial email index lets anonymization use this same row lock.
+      change {Huddlz.Accounts.AccountLifecycleLock, exclusive?: true}
+      change get_and_lock("FOR NO KEY UPDATE")
+
+      validate {AshAuthentication.Strategy.Password.PasswordValidation,
+                strategy_name: :password, password_argument: :current_password} do
+        before_action? true
+        where present(:current_password)
+      end
+
+      change Huddlz.Accounts.User.Changes.DeleteAccount
     end
 
     update :update_theme_preference do
@@ -695,11 +756,14 @@ defmodule Huddlz.Accounts.User do
         message "Enter a valid email address."
       end
 
-      # creates a reset token and invokes the relevant senders
-      run {AshAuthentication.Strategy.Password.RequestPasswordReset, action: :get_by_email}
+      # queues the reset mail; see Huddlz.Accounts.PasswordReset
+      run Huddlz.Accounts.User.Actions.RequestPasswordReset
     end
 
     update :reset_password_with_token do
+      # the link is checked again under a row lock, which an atomic update cannot take
+      require_atomic? false
+
       argument :reset_token, :string do
         allow_nil? false
         sensitive? true
@@ -721,6 +785,11 @@ defmodule Huddlz.Accounts.User do
       # validates the provided reset token
       validate AshAuthentication.Strategy.Password.ResetTokenValidation
 
+      # ...and again under the account's row lock, where an email change that
+      # revoked the link in the meantime is visible
+      change get_and_lock(:for_update)
+      change Huddlz.Accounts.User.Changes.RevalidateResetLink
+
       # validates that the password matches the confirmation
       validate AshAuthentication.Strategy.Password.PasswordConfirmationValidation
 
@@ -729,17 +798,55 @@ defmodule Huddlz.Accounts.User do
 
       # Generates an authentication token for the user
       change AshAuthentication.GenerateTokenChange
+
+      # A reset link proves the inbox and confirms the account, like a
+      # confirmation link, so waiting email invitations become available.
+      change Huddlz.Accounts.User.Changes.QueueConfirmedInvitations
     end
 
     read :sign_in_with_api_key do
-      argument :api_key, :string, allow_nil?: false
+      argument :api_key, :string, allow_nil?: false, sensitive?: true
       prepare AshAuthentication.Strategy.ApiKey.SignInPreparation
     end
   end
 
   policies do
+    # Authentication strategies may be called from a browser viewing session.
+    # Carry its actor through those calls as well as through profile forms.
     bypass AshAuthentication.Checks.AshAuthenticationInteraction do
+      forbid_if ImpersonatedActor
       authorize_if always()
+    end
+
+    policy [
+      ImpersonatedActor,
+      action([
+        :set_password,
+        :change_password,
+        :reset_password_with_token,
+        :request_password_reset_token,
+        :register_with_password,
+        :sign_in_with_password,
+        :sign_in_with_token,
+        :sign_in_with_api_key,
+        :log_out_everywhere,
+        :delete_account,
+        :resend_confirmation,
+        :change_email,
+        :cancel_email_change,
+        :resend_email_change,
+        :approve_email_change,
+        :report_email_change
+      ])
+    ] do
+      access_type :strict
+      forbid_if always()
+    end
+
+    # A confirmation link for a different account can still start its own session.
+    policy [ImpersonatedActor, action(:confirm)] do
+      forbid_if expr(id == ^actor(:id))
+      authorize_if AshAuthentication.Checks.AshAuthenticationInteraction
     end
 
     # Self-role-change is forbidden for everyone, including admins. This
@@ -758,8 +865,10 @@ defmodule Huddlz.Accounts.User do
     # is gated by the regular policy above so admins are not exempt from the
     # self-role-change block.
     bypass actor_attribute_equals(:role, :admin) do
+      forbid_if ImpersonatedActor
       forbid_if action(:update_role)
       forbid_if action([:suspend, :restore])
+      forbid_if action(:delete_account)
       authorize_if always()
     end
 
@@ -857,8 +966,17 @@ defmodule Huddlz.Accounts.User do
       authorize_if expr(id == ^actor(:id))
     end
 
-    policy action([:resend_confirmation, :remember_confirmation_destination]) do
+    policy action([
+             :resend_confirmation,
+             :record_confirmation_resend,
+             :remember_confirmation_destination
+           ]) do
       description "People can ask for their own confirmation email again"
+      authorize_if expr(id == ^actor(:id))
+    end
+
+    policy action(:delete_account) do
+      description "People can delete only their own account"
       authorize_if expr(id == ^actor(:id))
     end
 
@@ -898,6 +1016,12 @@ defmodule Huddlz.Accounts.User do
     attribute :email, :ci_string do
       allow_nil? false
       public? true
+    end
+
+    attribute :confirmation_resends, {:array, :integer} do
+      allow_nil? false
+      default []
+      sensitive? true
     end
 
     attribute :email_change_resends, {:array, :integer} do
@@ -973,6 +1097,10 @@ defmodule Huddlz.Accounts.User do
     attribute :suspension_reason, :string do
       description "Why the account was suspended. Administrators only; never sent to the person."
       constraints max_length: 500
+    end
+
+    attribute :deleted_at, :utc_datetime_usec do
+      description "When the person deleted their account; the row is kept anonymized"
     end
 
     attribute :theme_preference, Huddlz.Accounts.ThemePreference do
@@ -1056,7 +1184,12 @@ defmodule Huddlz.Accounts.User do
   end
 
   identities do
-    identity :unique_email, [:email]
+    # Email is required. The predicate keeps the same unique addresses while
+    # excluding this index from PostgreSQL's candidate foreign keys. Updating
+    # email can then coexist with foreign keys to the immutable account ID.
+    identity :unique_email, [:email] do
+      where expr(not is_nil(email))
+    end
   end
 
   @doc """
@@ -1071,6 +1204,10 @@ defmodule Huddlz.Accounts.User do
   def admin?(%{is_admin: false}), do: false
   def admin?(%{role: :admin}), do: true
   def admin?(_), do: false
+
+  @doc "True once the person has deleted their account. Nil-safe."
+  def deleted?(%{deleted_at: %DateTime{}}), do: true
+  def deleted?(_), do: false
 
   @doc "True while the account is suspended. Nil-safe."
   def suspended?(%{suspended_at: %DateTime{}}), do: true

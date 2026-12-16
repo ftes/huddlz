@@ -4,9 +4,7 @@ defmodule Huddlz.Communities.Huddl.RecurrenceHelper do
 
   Two entry points:
 
-    * `regenerate_series/2` — used by the create-path worker. Clears and rebuilds
-      the future instances. Safe because freshly-created series have no
-      subscribers to lose.
+    * `regenerate_series/3` — used by the create-path worker to supply missing dates.
     * `reconcile_future_instances/3` — used by "edit all". Updates the existing
       future instances *in place* (preserving every RSVP/waitlist spot and
       notifying their subscribers), creates any newly-added dates, and removes
@@ -16,6 +14,7 @@ defmodule Huddlz.Communities.Huddl.RecurrenceHelper do
   alias Huddlz.Communities
   alias Huddlz.Communities.Huddl
   alias Huddlz.Communities.Huddl.CoverCopy
+  alias Huddlz.Communities.Huddl.GeneratedDate
   alias Huddlz.TimeZone
 
   @max_instances 104
@@ -32,17 +31,17 @@ defmodule Huddlz.Communities.Huddl.RecurrenceHelper do
     :max_attendees
   ]
 
-  @doc """
-  Clears every later instance in the series and regenerates them from `source`.
-  Idempotent, so a retried create-path Oban job rebuilds rather than duplicates.
-  Only appropriate when the instances have no subscribers (create path) — it
-  cascade-deletes RSVPs. "Edit all" uses `reconcile_future_instances/3` instead.
-  """
-  def regenerate_series(source, template) do
-    with {:ok, _occurrences} <- desired_occurrences(template) do
-      source |> future_instances() |> Enum.each(&destroy_instance!(&1))
-      generate_huddlz_from_template(template, source)
+  @doc "Whether every date on the current schedule has already been supplied."
+  def generation_complete?(template) do
+    case desired_occurrences(template, nil) do
+      {:ok, dates} -> GeneratedDate.all_recorded?(template.id, Enum.map(dates, &elem(&1, 0)))
+      {:error, _invalid_schedule} -> false
     end
+  end
+
+  @doc "Generate each scheduled date once, validating the whole schedule before starting."
+  def regenerate_series(source, template, job_id \\ nil) do
+    generate_dates(template, source, 0, job_id)
   end
 
   @doc """
@@ -75,7 +74,7 @@ defmodule Huddlz.Communities.Huddl.RecurrenceHelper do
     existing =
       source
       |> future_instances()
-      |> Enum.filter(&(&1.lifecycle_state in [:draft, :published]))
+      |> Enum.reject(&Huddl.cancelled?/1)
       |> Enum.sort_by(& &1.starts_at, DateTime)
 
     {retained, new_desired, obsolete_existing} = match_occurrences(existing, desired)
@@ -84,11 +83,16 @@ defmodule Huddlz.Communities.Huddl.RecurrenceHelper do
       update_instance!(instance, source, starts_at, ends_at, opts)
     end)
 
-    Enum.each(new_desired, fn {starts_at, ends_at} ->
-      create_instance!(source, template, starts_at, ends_at, opts)
+    create_opts = automatic_opts(opts)
+
+    Enum.each(new_desired, fn occurrence ->
+      instance = insert_instance!(source, template, occurrence, Ash.UUID.generate(), create_opts)
+      CoverCopy.copy_current(source.id, instance.id, create_opts) |> check_copy!()
     end)
 
     Enum.each(obsolete_existing, &remove_instance!(&1, opts))
+
+    GeneratedDate.record(template.id, [source.starts_at | Enum.map(desired, &elem(&1, 0))])
 
     :ok
   end
@@ -130,42 +134,51 @@ defmodule Huddlz.Communities.Huddl.RecurrenceHelper do
     {retained, new_desired, obsolete_existing}
   end
 
-  @doc """
-  Recursively generates future huddlz based on the template's frequency and
-  repeat_until date. Each new huddl copies the source huddl's properties and
-  advances the start/end times by the appropriate interval.
+  @doc "Generate the template's later dates, preserving local calendar time."
+  def generate_huddlz_from_template(template, source, count \\ 0) do
+    generate_dates(template, source, count, nil)
+  end
 
-  Monthly huddlz retain the selected local calendar day. Short months use their
-  final day; later months restore the selected day when it exists again.
-
-  Stops after `@max_instances` (#{@max_instances}) to prevent unbounded generation.
-  """
-  def generate_huddlz_from_template(template, source, count \\ 0)
-
-  def generate_huddlz_from_template(_template, _source, count) when count >= @max_instances,
-    do: :ok
-
-  def generate_huddlz_from_template(template, source, count) do
-    case desired_occurrence(template, count + 1) do
-      {:ok, {starts_at, ends_at}} ->
-        create_instance!(source, template, starts_at, ends_at)
-        generate_huddlz_from_template(template, source, count + 1)
-
-      {:error, _reason} = error ->
-        error
-
-      :done ->
-        :ok
+  defp generate_dates(template, source, count, job_id) do
+    with {:ok, occurrences} <- desired_occurrences(template, nil, count) do
+      # Avoid storage I/O for completed dates on a retry. The claim under
+      # the group lock still decides which worker supplies a missing date.
+      occurrences
+      |> Stream.with_index(count + 1)
+      |> Stream.reject(fn {{starts_at, _}, _} ->
+        GeneratedDate.recorded?(template.id, starts_at)
+      end)
+      |> Enum.each(fn {occurrence, index} ->
+        generate_date!(template, source, occurrence, index, job_id)
+      end)
     end
+  end
+
+  defp generate_date!(template, source, {starts_at, _ends_at} = occurrence, index, job_id) do
+    id = Ash.UUID.generate()
+    opts = automatic_opts([])
+    still_scheduled? = &(desired_occurrence(&1, index, nil) == {:ok, occurrence})
+
+    destination = if job_id, do: {:series_slot, job_id, starts_at}, else: id
+
+    CoverCopy.with_current_copy(source.id, id, destination, fn cover ->
+      GeneratedDate.generate_once!(template, starts_at, still_scheduled?, fn ->
+        insert_instance!(source, template, occurrence, id, opts)
+        CoverCopy.attach(cover, opts) |> check_copy!()
+      end)
+    end)
+    |> check_copy!()
   end
 
   @doc false
   # Later instances in the series, read through the dedicated visibility-free
-  # action so a private series is reached in full regardless of actor.
+  # action so a private series is reached in full regardless of actor. Only
+  # the source's own group is read.
   def future_instances(source) do
     Huddl
     |> Ash.Query.for_read(:siblings_in_series, %{
       huddl_template_id: source.huddl_template_id,
+      group_id: source.group_id,
       starting_after: source.starts_at
     })
     |> Ash.read!(authorize?: false)
@@ -174,8 +187,8 @@ defmodule Huddlz.Communities.Huddl.RecurrenceHelper do
   # The start/end times the series should have, from the source forward, capped
   # at @max_instances. Times shift with the source, so editing the time moves
   # every future occurrence.
-  defp desired_occurrences(template, starting_after \\ nil) do
-    1..@max_instances
+  defp desired_occurrences(template, starting_after, count \\ 0) do
+    (count + 1)..@max_instances//1
     |> Enum.reduce_while([], fn k, acc ->
       case desired_occurrence(template, k, starting_after) do
         {:ok, occurrence} -> {:cont, [occurrence | acc]}
@@ -190,7 +203,7 @@ defmodule Huddlz.Communities.Huddl.RecurrenceHelper do
     end
   end
 
-  defp desired_occurrence(template, index, starting_after \\ nil) do
+  defp desired_occurrence(template, index, starting_after) do
     starts_at_local = occurrence_datetime(template.starts_at_local, template, index)
     duration = NaiveDateTime.diff(template.ends_at_local, template.starts_at_local, :second)
     ends_at_local = NaiveDateTime.add(starts_at_local, duration, :second)
@@ -207,49 +220,46 @@ defmodule Huddlz.Communities.Huddl.RecurrenceHelper do
     end
   end
 
-  defp create_instance!(source, template, starts_at, ends_at, opts \\ []) do
+  defp automatic_opts(opts) do
     context = Keyword.get(opts, :context, %{})
     metadata = Map.put(context[:paper_trail_metadata] || %{}, :automatic?, true)
+    Keyword.put(opts, :context, Map.put(context, :paper_trail_metadata, metadata))
+  end
 
+  defp insert_instance!(source, template, {starts_at, ends_at}, id, opts) do
     # Instances follow the series wherever it lands, including into the past
     # when an organizer edits an earlier huddl, so they skip FutureStart.
-    create_opts = Keyword.put(opts, :context, Map.put(context, :allow_past_start?, true))
+    # Which series a huddl belongs to is not an input callers can supply, so
+    # it travels as a private argument.
+    create_opts =
+      opts
+      |> Keyword.put(:context, Map.put(opts[:context], :allow_past_start?, true))
+      |> Keyword.put(:private_arguments, %{series_template_id: template.id})
 
-    instance =
-      Huddl
-      |> Ash.Changeset.new()
-      |> Ash.Changeset.for_create(
-        :create,
-        instance_attrs(source, starts_at, ends_at, template),
-        create_opts
-      )
-      |> Ash.Changeset.set_context(%{paper_trail_metadata: metadata})
-      # Preserve series authorship after SetCreatorToActor runs, while the
-      # initiating editor remains the actor for audit attribution. This hook
-      # is internal; public creation still derives its creator from the actor.
-      |> Ash.Changeset.before_action(fn changeset ->
-        Ash.Changeset.force_change_attribute(changeset, :creator_id, source.creator_id)
-      end)
-      |> Ash.create!(authorize?: false)
-
-    copy_current_image!(source, instance, metadata, opts)
-    instance
+    Huddl
+    |> Ash.Changeset.new()
+    |> Ash.Changeset.for_create(
+      :create,
+      new_instance_attrs(source, starts_at, ends_at),
+      create_opts
+    )
+    |> Ash.Changeset.force_change_attribute(:id, id)
+    # Preserve series authorship after SetCreatorToActor runs, while the
+    # initiating editor remains the actor for audit attribution.
+    |> Ash.Changeset.before_action(fn changeset ->
+      Ash.Changeset.force_change_attribute(changeset, :creator_id, source.creator_id)
+    end)
+    |> Ash.create!(authorize?: false)
   end
 
-  defp copy_current_image!(source, instance, metadata, opts) do
-    context = Map.put(Keyword.get(opts, :context, %{}), :paper_trail_metadata, metadata)
+  defp check_copy!(:ok), do: :ok
+  defp check_copy!(:skipped), do: :ok
+  defp check_copy!({:error, %{__exception__: true} = error}), do: raise(error)
 
-    case CoverCopy.copy_current(source.id, instance.id, Keyword.put(opts, :context, context)) do
-      :ok -> :ok
-      {:error, %{__exception__: true} = error} -> raise error
-      {:error, reason} -> raise "failed to copy recurring huddl image: #{inspect(reason)}"
-    end
-  end
+  defp check_copy!({:error, reason}),
+    do: raise("failed to copy recurring huddl image: #{inspect(reason)}")
 
-  defp destroy_instance!(
-         instance,
-         opts \\ [authorize?: false, context: %{paper_trail_metadata: %{automatic?: true}}]
-       ) do
+  defp destroy_instance!(instance, opts) do
     instance.id
     |> Communities.list_huddl_cover_images(authorize?: false)
     |> then(fn
@@ -269,17 +279,15 @@ defmodule Huddlz.Communities.Huddl.RecurrenceHelper do
     |> Ash.destroy!(authorize?: false)
   end
 
-  defp remove_instance!(%{lifecycle_state: :draft} = instance, opts) do
-    destroy_instance!(instance, opts)
+  defp remove_instance!(%{cancelled_at: %DateTime{}}, _opts), do: :ok
+
+  defp remove_instance!(%{published_at: nil} = draft, opts) do
+    destroy_instance!(draft, opts)
   end
 
-  defp remove_instance!(%{lifecycle_state: :published} = instance, opts) do
-    Communities.cancel_huddl!(instance, nil, opts)
+  defp remove_instance!(published, opts) do
+    Communities.cancel_huddl!(published, nil, opts)
   end
-
-  defp remove_instance!(%{lifecycle_state: state}, _actor)
-       when state in [:cancelled, :completed],
-       do: :ok
 
   # Updates a kept instance in place via the :update action with
   # edit_type "instance", so the per-instance update notification emails this
@@ -296,20 +304,16 @@ defmodule Huddlz.Communities.Huddl.RecurrenceHelper do
     |> Ash.update!(authorize?: false)
   end
 
-  defp instance_attrs(source, starts_at, ends_at, template \\ nil) do
-    base =
-      @copied_attrs
-      |> Map.new(fn attr -> {attr, Map.fetch!(source, attr)} end)
-      |> Map.merge(%{starts_at: starts_at, ends_at: ends_at})
+  defp instance_attrs(source, starts_at, ends_at) do
+    @copied_attrs
+    |> Map.new(fn attr -> {attr, Map.fetch!(source, attr)} end)
+    |> Map.merge(%{starts_at: starts_at, ends_at: ends_at})
+  end
 
-    if template do
-      base
-      |> Map.put(:group_id, source.group_id)
-      |> Map.put(:huddl_template_id, template.id)
-      |> Map.put(:lifecycle_state, source.lifecycle_state)
-    else
-      base
-    end
+  defp new_instance_attrs(source, starts_at, ends_at) do
+    source
+    |> instance_attrs(starts_at, ends_at)
+    |> Map.merge(%{group_id: source.group_id, draft: Huddl.draft?(source)})
   end
 
   defp occurrence_datetime(datetime, %{interval: interval, unit: :week}, index) do

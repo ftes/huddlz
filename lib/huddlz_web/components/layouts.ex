@@ -35,7 +35,7 @@ defmodule HuddlzWeb.Layouts do
 
   attr :active_organize_section, :atom,
     default: nil,
-    values: [nil, :overview, :huddlz, :members, :settings],
+    values: [nil, :overview, :huddlz, :members, :social, :settings],
     doc: "active sub-tab inside an organize-group section"
 
   attr :active_admin_section, :atom,
@@ -413,7 +413,7 @@ defmodule HuddlzWeb.Layouts do
   end
 
   defp reminded(%User{confirmed_at: nil, __metadata__: metadata}),
-    do: not (metadata[:confirmation_reminder_hidden] == true)
+    do: is_nil(metadata[:impersonation]) and metadata[:confirmation_reminder_hidden] != true
 
   defp reminded(_user), do: false
 
@@ -502,7 +502,7 @@ defmodule HuddlzWeb.Layouts do
     >
       <span class="impersonation-who">
         Viewing huddlz as <strong>{@impersonation.user.display_name}</strong>
-        ({@impersonation.user.email})
+        ({@impersonation.user.email}). Only the account holder can report or block people.
       </span>
       <.form for={%{}} action={~p"/admin/impersonations/current"} method="delete">
         <button type="submit" class="impersonation-stop">

@@ -11,6 +11,7 @@ defmodule AdminImpersonationSteps do
   alias Huddlz.Accounts.User
   alias Huddlz.Communities.Group
   alias Huddlz.Test.Helpers.Authentication
+  alias HuddlzWeb.{GraphqlSocket, McpCase}
 
   step "I am told I cannot edit {string}", %{args: [name], session: session} = context do
     group = find_group(name)
@@ -98,6 +99,35 @@ defmodule AdminImpersonationSteps do
     Map.merge(context, %{session: session, conn: session})
   end
 
+  step "my viewing credential is refused by the APIs and agent tools",
+       %{session: session} = context do
+    token = Plug.Conn.get_session(session.conn, :user_token)
+    {:ok, claims} = AshAuthentication.Jwt.peek(token)
+    assert claims["purpose"] == "impersonation"
+
+    conn = Plug.Conn.put_req_header(build_conn(), "authorization", "Bearer " <> token)
+
+    for path <- ["/api/json/groups", "/api/auth/me"] do
+      assert Phoenix.ConnTest.dispatch(conn, HuddlzWeb.Endpoint, :get, path).status == 401
+    end
+
+    assert gql_post(conn, "{ __typename }").status == 401
+    assert McpCase.post_rpc(%{key: token}, "ping").status == 401
+
+    browser_response =
+      session.conn
+      |> Phoenix.ConnTest.recycle()
+      |> Plug.Conn.put_req_header("accept", "*/*")
+      |> Plug.Conn.put_req_header("authorization", "Bearer " <> token)
+      |> McpCase.json_post("/mcp", %{jsonrpc: "2.0", id: 1, method: "ping"})
+
+    assert browser_response.status == 401
+
+    assert {:ok, socket} = GraphqlSocket.connect(%{"token" => token}, %Phoenix.Socket{}, %{})
+    assert GraphqlSocket.id(socket) == nil
+    context
+  end
+
   step "no page says I am viewing as {string}", %{args: [name], session: session} = context do
     session
     |> refute_has("#impersonation-bar")
@@ -115,6 +145,28 @@ defmodule AdminImpersonationSteps do
   step "I stop viewing as {string}", %{args: [name], session: session} = context do
     session = click_button(session, "Stop viewing as #{name}")
     Map.merge(context, %{conn: session, session: session})
+  end
+
+  step "that viewing is ended without my browser", context do
+    Huddlz.Admin.Impersonation
+    |> Ash.Query.filter(is_nil(ended_at))
+    |> Ash.read_one!(authorize?: false)
+    |> Huddlz.Admin.stop_impersonation!(actor: context.current_user)
+
+    context
+  end
+
+  step "I am asked to sign in", %{session: session} = context do
+    assert_path(session, "/sign-in")
+    context
+  end
+
+  step "I am not offered to create an API key", %{session: session} = context do
+    session
+    |> refute_has("button", text: "Create key")
+    |> refute_has("a", text: "Create a key")
+
+    context
   end
 
   step "I am on the users page", %{session: session} = context do
@@ -166,10 +218,12 @@ defmodule AdminImpersonationSteps do
     admin = find_user(admin_email)
     user = find_user(email)
 
+    reviewer = find_user("other554@example.com")
+
     record =
       Huddlz.Admin.Impersonation
       |> Ash.Query.filter(admin_id == ^admin.id and user_id == ^user.id)
-      |> Ash.read_one!(actor: admin)
+      |> Ash.read_one!(actor: reviewer)
 
     assert record.ended_at
     assert DateTime.compare(record.ended_at, record.started_at) != :lt

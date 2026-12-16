@@ -56,7 +56,7 @@ defmodule Huddlz.Communities.HuddlCoverImage do
         # No scheduler - triggered immediately via run_oban_trigger
         scheduler_cron false
         queue :huddl_image_cleanup
-        # Retry with exponential backoff (max_attempts defaults to 20)
+        max_attempts 3
         backoff :exponential
         log_final_error? true
         worker_module_name Huddlz.Workers.HuddlImageCleanup
@@ -80,9 +80,11 @@ defmodule Huddlz.Communities.HuddlCoverImage do
 
     references do
       reference :huddl, on_delete: :delete
+      reference :pending_group, on_delete: :nilify
     end
 
     custom_indexes do
+      index [:thumbnail_path]
       index [:huddl_id, :inserted_at]
     end
   end
@@ -121,7 +123,9 @@ defmodule Huddlz.Communities.HuddlCoverImage do
       description "Create a pending image during eager upload (huddl_id = nil)"
       accept [:filename, :content_type, :size_bytes, :storage_path, :thumbnail_path]
 
-      # group_id is required for authorization but not stored
+      change set_attribute(:pending_group_id, arg(:group_id))
+      change set_attribute(:uploaded_by_id, actor(:id))
+
       argument :group_id, :uuid do
         allow_nil? false
         description "Group ID for authorization - actor must be a member"
@@ -156,6 +160,9 @@ defmodule Huddlz.Communities.HuddlCoverImage do
       change Huddlz.Communities.Changes.RequireActiveGroup
       description "Soft-delete a huddl image and trigger cleanup job"
       accept []
+      # A stale discard of a pending upload must not retire a cover that has since been saved.
+      change filter(expr(is_nil(deleted_at)))
+      change filter(expr(is_nil(huddl_id))), where: [attributes_absent(:huddl_id)]
       change set_attribute(:deleted_at, &DateTime.utc_now/0)
       change run_oban_trigger(:cleanup_storage)
     end
@@ -172,6 +179,11 @@ defmodule Huddlz.Communities.HuddlCoverImage do
       validate attributes_absent(:huddl_id),
         message: "can only assign unassigned images"
 
+      change filter(
+               expr(is_nil(huddl_id) and is_nil(deleted_at) and uploaded_by_id == ^actor(:id))
+             )
+
+      change filter(expr(exists(pending_group.huddlz, id == ^arg(:huddl_id))))
       change set_attribute(:huddl_id, arg(:huddl_id))
     end
 
@@ -287,13 +299,10 @@ defmodule Huddlz.Communities.HuddlCoverImage do
       authorize_if Huddlz.Communities.HuddlCoverImage.Checks.IsHuddlGroupOwnerOrOrganizer
     end
 
-    # Group owners/organizers can soft-delete their huddl's images
-    # For pending images (no huddl), any authenticated user can soft-delete their own
     policy action(:soft_delete) do
-      description "Group owners/organizers can soft-delete huddl images; authenticated users can soft-delete pending images"
-      # Allow if the image has no huddl (pending) and actor is present
-      authorize_if expr(is_nil(huddl_id) and not is_nil(^actor(:id)))
-      # Allow if the actor is owner/organizer of the huddl's group
+      description "Uploaders can discard pending covers; authorized editors can remove saved covers"
+      forbid_unless actor_present()
+      authorize_if expr(is_nil(huddl_id) and uploaded_by_id == ^actor(:id))
       authorize_if Huddlz.Communities.HuddlCoverImage.Checks.IsHuddlGroupOwnerOrOrganizer
     end
 
@@ -306,6 +315,7 @@ defmodule Huddlz.Communities.HuddlCoverImage do
 
   attributes do
     uuid_primary_key :id
+    attribute :uploaded_by_id, :uuid
 
     attribute :filename, :string do
       allow_nil? false
@@ -332,7 +342,7 @@ defmodule Huddlz.Communities.HuddlCoverImage do
     end
 
     attribute :thumbnail_path, :string do
-      allow_nil? true
+      allow_nil? false
       public? true
       description "Path to the resized thumbnail (1280x720) in storage"
     end
@@ -347,6 +357,8 @@ defmodule Huddlz.Communities.HuddlCoverImage do
   end
 
   relationships do
+    belongs_to :pending_group, Huddlz.Communities.Group
+
     belongs_to :huddl, Huddlz.Communities.Huddl do
       attribute_type :uuid
       # Allow nil for pending images (not yet assigned to a huddl)

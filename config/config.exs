@@ -17,7 +17,13 @@ config :phoenix, :filter_parameters, [
   "token",
   "webhook",
   "query",
-  "variables"
+  "variables",
+  "code",
+  "state",
+  "confirm",
+  "return_to",
+  "url",
+  "redirect"
 ]
 
 config :elixir, :time_zone_database, Tzdata.TimeZoneDatabase
@@ -38,6 +44,8 @@ config :huddlz, :notification_queue, Huddlz.Notifications.ObanQueue
 
 config :huddlz, Oban,
   engine: Oban.Engines.Basic,
+  lifeline: [rescue_after: {1, :hour}],
+  shutdown_grace_period: :timer.seconds(15),
   notifier: Oban.Notifiers.PG,
   queues: [
     default: 10,
@@ -49,11 +57,19 @@ config :huddlz, Oban,
   ],
   repo: Huddlz.Repo,
   plugins: [
+    # Finished, cancelled and discarded jobs are kept for a week, long enough
+    # to see what a failing job said, and then removed.
+    {Oban.Plugins.Pruner, max_age: 60 * 60 * 24 * 7},
     {Oban.Plugins.Cron,
      crontab: [
        {"@reboot", Huddlz.Sitemaps.Refresh},
        {"*/15 * * * *", Huddlz.Sitemaps.Refresh},
-       {"0 3 * * *", Huddlz.Audit.Prune}
+       {"0 3 * * *", Huddlz.Audit.Prune},
+       {"*/5 * * * *", Huddlz.Communities.Workers.ReportDiscardedSeries},
+       {"*/5 * * * *", Huddlz.Admin.Impersonation.Expire},
+       # Catches slugs written by the previous release during a deploy.
+       {"@reboot", Huddlz.Communities.Group.SlugRepair},
+       {"30 3 * * *", Huddlz.Communities.Group.SlugRepair}
      ]}
   ]
 
@@ -62,7 +78,8 @@ config :huddlz, Oban,
 config :huddlz, :auth_rate_limits,
   sign_in: [limit: 10, per: :timer.minutes(1)],
   register: [limit: 5, per: :timer.minutes(1)],
-  password_reset: [limit: 3, per: :timer.hours(1)]
+  password_reset: [limit: 3, per: :timer.hours(1)],
+  delete_account: [limit: 5, per: :timer.minutes(5)]
 
 config :ash,
   default_string_length_count: :codepoints,
@@ -184,6 +201,14 @@ config :tailwind,
     ),
     cd: Path.expand("..", __DIR__)
   ]
+
+if config_env() in [:prod, :test] do
+  config :logger, :default_handler,
+    filters: [
+      remote_gl: {&:logger_filters.remote_gl/2, :stop},
+      private_crashes: {&Huddlz.CrashLog.filter/2, []}
+    ]
+end
 
 # Configures Elixir's Logger
 config :logger, :default_formatter,

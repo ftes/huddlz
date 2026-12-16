@@ -430,6 +430,28 @@ defmodule Huddlz.Communities.HuddlAccessControlTest do
       assert visible_virtual_link(cancelled, owner) == nil
     end
 
+    test "the link is withdrawn from everyone once the huddl has ended", %{
+      owner: owner,
+      member: member,
+      virtual_huddl: virtual_huddl
+    } do
+      Huddlz.Communities.rsvp_huddl!(virtual_huddl, actor: member)
+
+      assert visible_virtual_link(virtual_huddl, member) == "https://zoom.us/j/secret123"
+
+      ended =
+        Ash.Seed.update!(virtual_huddl, %{
+          starts_at: DateTime.add(DateTime.utc_now(), -2, :hour),
+          ends_at: DateTime.add(DateTime.utc_now(), -1, :hour)
+        })
+
+      assert %Ash.ForbiddenField{} =
+               Huddlz.Communities.get_huddl!(ended.id, actor: member).virtual_link
+
+      assert visible_virtual_link(ended, member) == nil
+      assert visible_virtual_link(ended, owner) == nil
+    end
+
     test "organizers can read and edit a draft link without exposing attendee access", %{
       owner: owner,
       group: group
@@ -440,7 +462,7 @@ defmodule Huddlz.Communities.HuddlAccessControlTest do
             group_id: group.id,
             creator_id: owner.id,
             actor: owner,
-            lifecycle_state: :draft,
+            draft: true,
             event_type: :virtual,
             virtual_link: "https://example.com/draft"
           )
@@ -587,7 +609,7 @@ defmodule Huddlz.Communities.HuddlAccessControlTest do
             group_id: group.id,
             creator_id: owner.id,
             actor: owner,
-            lifecycle_state: :draft
+            draft: true
           )
         )
 
@@ -605,7 +627,7 @@ defmodule Huddlz.Communities.HuddlAccessControlTest do
             group_id: group.id,
             creator_id: owner.id,
             actor: owner,
-            lifecycle_state: :draft
+            draft: true
           )
         )
 
